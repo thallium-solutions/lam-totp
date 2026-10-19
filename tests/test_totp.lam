@@ -1,0 +1,143 @@
+# Test: RFC 6238 TOTP — the Appendix B test vectors (SHA-1, SHA-256 and
+# SHA-512, 8 digits) at all six reference times, time steps for other
+# periods and negative times, the verification window, the replay guard,
+# code normalisation and configuration validation.
+#
+# expect: rfc6238 appendix b: 18/18
+# expect: steps and periods: 10/10
+# expect: verify window: 9/9
+# expect: replay guard: 6/6
+# expect: code input: 6/6
+# expect: validate: 6/6
+
+from @lam/totp import Totp
+from lamerrors import Result
+
+class Checks {
+    func init(self, name: str) {
+        self.name: str = name
+        self.passed: int = 0
+        self.total: int = 0
+    }
+
+    func eq(self, label: str, got: str, want: str) {
+        self.total++
+        if got == want {
+            self.passed++
+        } else {
+            print(f"FAIL {self.name} / {label}: got \"{got}\", want \"{want}\"")
+        }
+    }
+
+    func eqInt(self, label: str, got: int, want: int) {
+        self.eq(label, str(got), str(want))
+    }
+
+    func truth(self, label: str, value: bool) {
+        self.eq(label, str(value), "true")
+    }
+
+    func done(self) {
+        print(f"{self.name}: {self.passed}/{self.total}")
+    }
+}
+
+func main() {
+    # The RFC 6238 seeds: "12345678901234567890" repeated to 20, 32 and 64
+    # bytes, in Base32.
+    seeds: dict[str, str] = {
+        "SHA1": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        "SHA256": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA",
+        "SHA512": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA",
+    }
+    vectors: list[str] = [
+        "59 94287082 46119246 90693936",
+        "1111111109 07081804 68084774 25091201",
+        "1111111111 14050471 67062674 99943326",
+        "1234567890 89005924 91819424 93441116",
+        "2000000000 69279037 90698825 38618901",
+        "20000000000 65353130 77737706 47863826",
+    ]
+    algorithms: list[str] = ["SHA1", "SHA256", "SHA512"]
+
+    c: Checks = Checks("rfc6238 appendix b")
+    for line in vectors {
+        parts: list[str] = line.split(" ")
+        unix: int = int(parts[0])
+        for i, algorithm in enumerate(algorithms) {
+            totp: Totp = Totp(8, 30, algorithm)
+            c.eq(f"{algorithm} T={unix}", totp.code(seeds[algorithm], unix), parts[i + 1])
+        }
+    }
+    c.done()
+
+    secret: str = seeds["SHA1"]
+    totp: Totp = Totp()
+
+    c = Checks("steps and periods")
+    c.eqInt("step of 59", totp.stepAt(59), 1)
+    c.eqInt("step of 1234567890", totp.stepAt(1234567890), 41152263)
+    c.eqInt("step of 0", totp.stepAt(0), 0)
+    c.eqInt("negative time floors", totp.stepAt(-1), -1)
+    c.eqInt("remaining at a boundary", totp.remaining(60), 30)
+    c.eqInt("remaining before a boundary", totp.remaining(59), 1)
+    c.eq("6-digit code at 59", totp.code(secret, 59), "287082")
+    c.eq("60 s period", Totp(6, 60).code(secret, 1234567890), "713351")
+    c.eqInt("60 s period step", Totp(6, 60).stepAt(1234567890), 20576131)
+    c.eq("code before the epoch is empty", totp.code(secret, -30), "")
+    c.done()
+
+    now: int = 1234567890
+    step: int = totp.stepAt(now)
+    current: str = totp.codeAt(secret, step)
+
+    c = Checks("verify window")
+    c.eqInt("current code", totp.verify(secret, current, now), step)
+    c.eqInt("previous step (clock behind)", totp.verify(secret, totp.codeAt(secret, step - 1), now), step - 1)
+    c.eqInt("next step (clock ahead)", totp.verify(secret, totp.codeAt(secret, step + 1), now), step + 1)
+    c.eqInt("two steps ahead refused", totp.verify(secret, totp.codeAt(secret, step + 2), now), -1)
+    c.eqInt("two steps behind refused", totp.verify(secret, totp.codeAt(secret, step - 2), now), -1)
+    c.eqInt("window 2 accepts two behind", totp.verify(secret, totp.codeAt(secret, step - 2), now, -1, 2), step - 2)
+    c.eqInt("window 0 is exact", totp.verify(secret, totp.codeAt(secret, step - 1), now, -1, 0), -1)
+    c.eqInt("negative window means 0", totp.verify(secret, current, now, -1, -3), step)
+    c.eqInt("other secret refused", totp.verify("JBSWY3DPEHPK3PXP", current, now), -1)
+    c.done()
+
+    c = Checks("replay guard")
+    c.eqInt("used step refused", totp.verify(secret, current, now, step), -1)
+    c.eqInt("newer than lastStep accepted", totp.verify(secret, current, now, step - 1), step)
+    c.eqInt("older code after a newer one refused", totp.verify(secret, totp.codeAt(secret, step - 1), now, step), -1)
+    c.eqInt("next code after the current one", totp.verify(secret, totp.codeAt(secret, step + 1), now, step), step + 1)
+    # Simulated sign-ins: each accepted step becomes the new lastStep.
+    lastStep: int = 0
+    accepted: int = 0
+    for t in [now, now + 5, now + 31, now + 31, now + 62] {
+        got: int = totp.verify(secret, totp.code(secret, t), t, lastStep)
+        if got > lastStep {
+            lastStep = got
+            accepted++
+        }
+    }
+    c.eqInt("one acceptance per step", accepted, 3)
+    c.eqInt("lastStep advanced", lastStep, totp.stepAt(now + 62))
+    c.done()
+
+    c = Checks("code input")
+    c.eqInt("spaces inside", totp.verify(secret, current[:3] + " " + current[3:], now), step)
+    c.eqInt("tabs and newline", totp.verify(secret, "\t" + current + "\n", now), step)
+    c.eqInt("5 digits refused", totp.verify(secret, current[:5], now), -1)
+    c.eqInt("7 digits refused", totp.verify(secret, current + "0", now), -1)
+    c.eqInt("letters refused", totp.verify(secret, "abcdef", now), -1)
+    c.eqInt("lower-case spaced secret", totp.verify("gezd gnbv gy3t qojq gezd gnbv gy3t qojq", current, now), step)
+    c.done()
+
+    c = Checks("validate")
+    c.truth("defaults", totp.validate().ok())
+    c.truth("8 digits 60 s SHA512", Totp(8, 60, "sha512").validate().ok())
+    zero: Result[bool] = Totp(6, 0).validate()
+    c.truth("period 0 rejected", not zero.ok() and zero.error.message.contains("period"))
+    c.eq("error kind", zero.error.kind, "OtpConfigError")
+    c.eq("period 0 never codes", Totp(6, 0).code(secret, now), "")
+    c.eqInt("period 0 never verifies", Totp(6, 0).verify(secret, current, now), -1)
+    c.done()
+}

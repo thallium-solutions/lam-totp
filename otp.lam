@@ -1,0 +1,460 @@
+# @lam/totp — one-time passwords.
+#
+# RFC 4226 HOTP and RFC 6238 TOTP with HMAC-SHA1, HMAC-SHA256 and
+# HMAC-SHA512, 6 to 8 digits and any period, plus RFC 4648 Base32 secrets
+# and ``otpauth://`` URI building. Secrets are Base32 text everywhere in
+# the API: upper or lower case, spaces allowed, padding optional (it is
+# never produced).
+#
+# Usage::
+#
+#     from @lam/totp import Totp
+#
+#     secret: str = Totp.newSecret()                 # 160 random bits
+#     totp: Totp = Totp()                            # 6 digits, 30 s, SHA1
+#     link: str = totp.uri(secret, "ACME", "ada@example.com")
+#     step: int = totp.verify(secret, code, nowUnix, lastStep)
+#     if step >= 0 { ... store step as the new lastStep ... }
+#
+# Malformed secrets and configurations never panic: ``codeAt`` returns
+# ``""`` and ``verify`` returns ``-1``; call ``validate()`` /
+# ``OtpSecret.decode`` when a precise error is needed.
+
+from lamerrors import Result, Error
+
+go! {
+    import (
+        "crypto/hmac"
+        totpcrand "crypto/rand"
+        "crypto/sha1"
+        "crypto/sha256"
+        "crypto/sha512"
+        "crypto/subtle"
+        "encoding/base32"
+        "encoding/binary"
+        "encoding/hex"
+        "hash"
+        "strconv"
+        "strings"
+    )
+
+    var totpBase32 = base32.StdEncoding.WithPadding(base32.NoPadding)
+
+    // totpAlgorithm maps "sha1", "SHA-256", " Sha512 " ... to the canonical
+    // otpauth spelling, or "" when unsupported.
+    func totpAlgorithm(name string) string {
+        upper := strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(name)), "-", "")
+        switch upper {
+        case "SHA1", "SHA256", "SHA512":
+            return upper
+        }
+        return ""
+    }
+
+    // totpAlgorithmOr is the canonical spelling, or the trimmed upper-case
+    // input when unsupported (so ``validate`` can name it).
+    func totpAlgorithmOr(name string) string {
+        if canonical := totpAlgorithm(name); canonical != "" {
+            return canonical
+        }
+        return strings.ToUpper(strings.TrimSpace(name))
+    }
+
+    func totpHashFor(algorithm string) func() hash.Hash {
+        switch algorithm {
+        case "SHA1":
+            return sha1.New
+        case "SHA256":
+            return sha256.New
+        case "SHA512":
+            return sha512.New
+        }
+        return nil
+    }
+
+    // totpCanonicalSecret removes ASCII whitespace and '=' padding and
+    // upper-cases the text; ok is false unless it is non-empty RFC 4648
+    // Base32.
+    func totpCanonicalSecret(secret string) (string, []byte, bool) {
+        var b strings.Builder
+        for i := 0; i < len(secret); i++ {
+            c := secret[i]
+            switch {
+            case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+                continue
+            case c >= 'a' && c <= 'z':
+                b.WriteByte(c - 'a' + 'A')
+            default:
+                b.WriteByte(c)
+            }
+        }
+        text := strings.TrimRight(b.String(), "=")
+        if text == "" {
+            return "", nil, false
+        }
+        raw, err := totpBase32.DecodeString(text)
+        if err != nil || len(raw) == 0 {
+            return "", nil, false
+        }
+        return text, raw, true
+    }
+
+    // totpOtp is the RFC 4226 value (dynamic truncation, ``digits`` digits).
+    func totpOtp(key []byte, counter uint64, digits int, algorithm string) string {
+        newHash := totpHashFor(algorithm)
+        if newHash == nil || digits < 6 || digits > 8 {
+            return ""
+        }
+        var msg [8]byte
+        binary.BigEndian.PutUint64(msg[:], counter)
+        mac := hmac.New(newHash, key)
+        mac.Write(msg[:])
+        sum := mac.Sum(nil)
+        offset := int(sum[len(sum)-1] & 0x0f)
+        value := binary.BigEndian.Uint32(sum[offset:offset+4]) & 0x7fffffff
+        modulus := uint32(1)
+        for i := 0; i < digits; i++ {
+            modulus *= 10
+        }
+        text := strconv.FormatUint(uint64(value%modulus), 10)
+        return strings.Repeat("0", digits-len(text)) + text
+    }
+
+    func totpCode(secret string, counter int, digits int, algorithm string) string {
+        if counter < 0 {
+            return ""
+        }
+        _, raw, ok := totpCanonicalSecret(secret)
+        if !ok {
+            return ""
+        }
+        return totpOtp(raw, uint64(counter), digits, algorithm)
+    }
+
+    // totpCleanCode drops ASCII whitespace; "" unless exactly ``digits``
+    // decimal digits remain.
+    func totpCleanCode(code string, digits int) string {
+        var b strings.Builder
+        for i := 0; i < len(code); i++ {
+            c := code[i]
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                continue
+            }
+            if c < '0' || c > '9' {
+                return ""
+            }
+            b.WriteByte(c)
+        }
+        if b.Len() != digits {
+            return ""
+        }
+        return b.String()
+    }
+
+    // totpEqual compares in constant time for equal-length inputs.
+    func totpEqual(a string, b string) bool {
+        return len(a) == len(b) && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+    }
+
+    // totpMatch scans counters ``from``..``to`` (inclusive) and returns the
+    // first one whose code equals ``code`` and is greater than ``after``;
+    // -1 when none. Every candidate is computed and compared so the time
+    // taken does not depend on where (or whether) the code matched.
+    func totpMatch(secret string, code string, from int, to int, after int, digits int, algorithm string) int {
+        clean := totpCleanCode(code, digits)
+        _, raw, ok := totpCanonicalSecret(secret)
+        if clean == "" || !ok || totpHashFor(algorithm) == nil || digits < 6 || digits > 8 {
+            return -1
+        }
+        found := -1
+        for counter := from; counter <= to; counter++ {
+            if counter < 0 {
+                continue
+            }
+            candidate := totpOtp(raw, uint64(counter), digits, algorithm)
+            if totpEqual(candidate, clean) && counter > after && found < 0 {
+                found = counter
+            }
+        }
+        return found
+    }
+
+    func totpFloorDiv(a int, b int) int {
+        q := a / b
+        if (a%b != 0) && ((a < 0) != (b < 0)) {
+            q--
+        }
+        return q
+    }
+
+    func totpNewSecret(n int) string {
+        if n < 16 {
+            n = 16
+        }
+        raw := make([]byte, n)
+        if _, err := totpcrand.Read(raw); err != nil {
+            panic("@lam/totp: crypto/rand failed: " + err.Error())
+        }
+        return totpBase32.EncodeToString(raw)
+    }
+
+    // totpEscape percent-encodes everything but RFC 3986 unreserved
+    // characters and '@' (so "ada@example.com" stays readable); spaces
+    // become %20, never '+'.
+    func totpEscape(text string) string {
+        const hexDigits = "0123456789ABCDEF"
+        var b strings.Builder
+        for i := 0; i < len(text); i++ {
+            c := text[i]
+            if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                c == '-' || c == '.' || c == '_' || c == '~' || c == '@' {
+                b.WriteByte(c)
+                continue
+            }
+            b.WriteByte('%')
+            b.WriteByte(hexDigits[c>>4])
+            b.WriteByte(hexDigits[c&15])
+        }
+        return b.String()
+    }
+
+    // totpBuildUri renders a Key Uri Format link: label "issuer:account"
+    // (each part escaped, ':' inside them becomes %3A), then secret,
+    // issuer, algorithm, digits, period (totp) or counter (hotp), image.
+    func totpBuildUri(kind string, secret string, issuer string, account string, algorithm string, digits int, period int, counter int, image string) string {
+        if canonical, _, ok := totpCanonicalSecret(secret); ok {
+            secret = canonical
+        }
+        label := totpEscape(account)
+        if issuer != "" {
+            label = totpEscape(issuer) + ":" + label
+        }
+        var b strings.Builder
+        b.WriteString("otpauth://")
+        b.WriteString(kind)
+        b.WriteString("/")
+        b.WriteString(label)
+        b.WriteString("?secret=")
+        b.WriteString(totpEscape(secret))
+        if issuer != "" {
+            b.WriteString("&issuer=")
+            b.WriteString(totpEscape(issuer))
+        }
+        b.WriteString("&algorithm=")
+        b.WriteString(totpEscape(totpAlgorithmOr(algorithm)))
+        b.WriteString("&digits=")
+        b.WriteString(strconv.Itoa(digits))
+        if kind == "hotp" {
+            b.WriteString("&counter=")
+            b.WriteString(strconv.Itoa(counter))
+        } else {
+            b.WriteString("&period=")
+            b.WriteString(strconv.Itoa(period))
+        }
+        if image != "" {
+            b.WriteString("&image=")
+            b.WriteString(totpEscape(image))
+        }
+        return b.String()
+    }
+
+    func totpConfigProblem(digits int, period int, algorithm string) string {
+        if totpAlgorithm(algorithm) == "" {
+            return "unsupported algorithm " + strconv.Quote(algorithm) + " (use SHA1, SHA256 or SHA512)"
+        }
+        if digits < 6 || digits > 8 {
+            return "digits must be 6, 7 or 8, not " + strconv.Itoa(digits)
+        }
+        if period < 1 {
+            return "period must be at least 1 second, not " + strconv.Itoa(period)
+        }
+        return ""
+    }
+
+    func totpHexToBase32(text string) (string, bool) {
+        raw, err := hex.DecodeString(strings.TrimSpace(text))
+        if err != nil || len(raw) == 0 {
+            return "", false
+        }
+        return totpBase32.EncodeToString(raw), true
+    }
+}
+
+#- Base32 (RFC 4648) secret helpers. Raw secret bytes are carried in a
+   ``str`` (like ``lambase64``), so arbitrary bytes round-trip. -#
+class OtpSecret {
+    #- ``bytes`` cryptographically random bytes (default 20 = 160 bits, the
+       RFC 4226 recommendation; values below 16 are raised to 16) as
+       upper-case unpadded Base32. -#
+    static func generate(bytes: int = 20) -> str {
+        return go!(totpNewSecret(bytes))
+    }
+
+    #- Canonical form: upper case, no spaces, no padding; ``""`` when the
+       text is not valid Base32. -#
+    static func normalize(secret: str) -> str {
+        out: str = ""
+        go! {
+            if canonical, _, ok := totpCanonicalSecret(secret); ok {
+                out = canonical
+            }
+        }
+        return out
+    }
+
+    static func isValid(secret: str) -> bool {
+        return OtpSecret.normalize(secret) != ""
+    }
+
+    #- The raw key bytes of a Base32 secret. -#
+    static func decode(secret: str) -> Result[str] {
+        out: str = ""
+        ok: bool = false
+        go! {
+            if _, raw, valid := totpCanonicalSecret(secret); valid {
+                out = string(raw)
+                ok = true
+            }
+        }
+        if not ok {
+            return Result.Err(Error("OtpSecretError", "the secret is not valid Base32 (RFC 4648: A-Z and 2-7, spaces and padding allowed)"))
+        }
+        return Result.Ok(out)
+    }
+
+    #- Unpadded upper-case Base32 of raw key bytes. -#
+    static func encode(raw: str) -> str {
+        return go!(totpBase32.EncodeToString([]byte(raw)))
+    }
+
+    #- Base32 secret from a hexadecimal key (as printed by some servers and
+       by the RFC test vectors). -#
+    static func fromHex(hexKey: str) -> Result[str] {
+        out: str = ""
+        ok: bool = false
+        go! {
+            out, ok = totpHexToBase32(hexKey)
+        }
+        if not ok {
+            return Result.Err(Error("OtpSecretError", "the key is not valid hexadecimal"))
+        }
+        return Result.Ok(out)
+    }
+}
+
+#- RFC 4226 counter-based one-time passwords. -#
+class Hotp {
+    func init(self, digits: int = 6, algorithm: str = "SHA1") {
+        self.digits: int = digits
+        self.algorithm: str = go!(totpAlgorithmOr(algorithm))
+    }
+
+    #- Same as ``OtpSecret.generate``. -#
+    static func newSecret(bytes: int = 20) -> str {
+        return go!(totpNewSecret(bytes))
+    }
+
+    #- ``Ok(true)``, or an ``OtpConfigError`` naming the bad setting. -#
+    func validate(self) -> Result[bool] {
+        problem: str = go!(totpConfigProblem(s.Digits, 1, s.Algorithm))
+        if problem != "" {
+            return Result.Err(Error("OtpConfigError", problem))
+        }
+        return Result.Ok(true)
+    }
+
+    #- The code for ``counter`` (zero-padded); ``""`` for an invalid
+       secret, configuration or negative counter. -#
+    func codeAt(self, secret: str, counter: int) -> str {
+        return go!(totpCode(secret, counter, s.Digits, s.Algorithm))
+    }
+
+    #- The counter in ``counter`` .. ``counter + lookAhead`` whose code
+       equals ``code`` (spaces ignored), or ``-1``. Store the returned
+       value + 1 as the next expected counter (RFC 4226 resynchronisation).
+       Comparisons are constant-time. -#
+    func verify(self, secret: str, code: str, counter: int, lookAhead: int = 0) -> int {
+        ahead: int = lookAhead if lookAhead > 0 else 0
+        return go!(totpMatch(secret, code, counter, counter + ahead, -1, s.Digits, s.Algorithm))
+    }
+
+    #- ``otpauth://hotp/...`` provisioning URI (see ``OtpAuth``). -#
+    func uri(self, secret: str, issuer: str, account: str, counter: int = 0, image: str = "") -> str {
+        return go!(totpBuildUri("hotp", secret, issuer, account, s.Algorithm, s.Digits, 30, counter, image))
+    }
+}
+
+#- RFC 6238 time-based one-time passwords (Unix epoch T0 = 0). -#
+class Totp {
+    func init(self, digits: int = 6, period: int = 30, algorithm: str = "SHA1") {
+        self.digits: int = digits
+        self.period: int = period
+        self.algorithm: str = go!(totpAlgorithmOr(algorithm))
+    }
+
+    #- ``bytes`` random bytes as Base32 (default 20 = 160 bits, 32
+       characters); same as ``OtpSecret.generate``. -#
+    static func newSecret(bytes: int = 20) -> str {
+        return go!(totpNewSecret(bytes))
+    }
+
+    #- ``Ok(true)``, or an ``OtpConfigError`` naming the bad setting. -#
+    func validate(self) -> Result[bool] {
+        problem: str = go!(totpConfigProblem(s.Digits, s.Period, s.Algorithm))
+        if problem != "" {
+            return Result.Err(Error("OtpConfigError", problem))
+        }
+        return Result.Ok(true)
+    }
+
+    #- The time step of ``unix`` (floor(unix / period)). -#
+    func stepAt(self, unix: int) -> int {
+        if self.period < 1 {
+            return -1
+        }
+        return go!(totpFloorDiv(unix, s.Period))
+    }
+
+    #- Seconds until the code of ``unix`` expires (1 .. period). -#
+    func remaining(self, unix: int) -> int {
+        if self.period < 1 {
+            return 0
+        }
+        return (self.stepAt(unix) + 1) * self.period - unix
+    }
+
+    #- The code of time step ``step``; ``""`` for an invalid secret or
+       configuration or a negative step. -#
+    func codeAt(self, secret: str, step: int) -> str {
+        return go!(totpCode(secret, step, s.Digits, s.Algorithm))
+    }
+
+    #- The code valid at ``unix``. -#
+    func code(self, secret: str, unix: int) -> str {
+        if self.period < 1 {
+            return ""
+        }
+        return self.codeAt(secret, self.stepAt(unix))
+    }
+
+    #- The time step in ``now ± window`` steps whose code equals ``code``
+       (spaces ignored) and that is greater than ``lastStep``, or ``-1``.
+       Persist the returned step as the account's new ``lastStep`` (with a
+       conditional update) so a code cannot be used twice. The earliest
+       matching step wins; every candidate is compared in constant time. -#
+    func verify(self, secret: str, code: str, nowUnix: int, lastStep: int = -1, window: int = 1) -> int {
+        if self.period < 1 {
+            return -1
+        }
+        skew: int = window if window > 0 else 0
+        step: int = self.stepAt(nowUnix)
+        return go!(totpMatch(secret, code, step - skew, step + skew, lastStep, s.Digits, s.Algorithm))
+    }
+
+    #- ``otpauth://totp/...`` provisioning URI for authenticator apps:
+       label ``issuer:account``, then ``secret``, ``issuer``, ``algorithm``,
+       ``digits``, ``period`` and (optional) ``image``. -#
+    func uri(self, secret: str, issuer: str, account: str, image: str = "") -> str {
+        return go!(totpBuildUri("totp", secret, issuer, account, s.Algorithm, s.Digits, s.Period, 0, image))
+    }
+}

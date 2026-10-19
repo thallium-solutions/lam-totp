@@ -1,0 +1,259 @@
+# Test: drop-in compatibility with the managed-file-transfer implementation
+# this package was extracted from (lib/mft/team.lam ``Totp`` and the
+# recovery codes of ``Mfa.enable``/``Mfa.verify``). ``MftTotp`` below is
+# that code verbatim (renamed so it can share the Go package with
+# ``Totp``). The test ports MFT's tests/unit/test_totp.lam to the package
+# API, then compares both implementations on thousands of secrets, times,
+# replay states and codes: same secrets, same codes, same accepted step
+# (MFT's "no match" 0 is the package's -1), same otpauth settings, and
+# recovery-code hashes MFT already stores keep verifying.
+#
+# expect: mft unit test ported: 11/11
+# expect: codes agree: 2000/2000
+# expect: matched steps agree: 4200/4200
+# expect: uris agree: 50/50
+# expect: recovery codes agree: 60/60
+
+from @lam/totp import Totp, OtpAuth, RecoveryCodes
+from lamcrypto import Crypto
+from lamhash import Hash
+
+go! {
+    import (
+        "crypto/hmac"
+        mftcryptorand "crypto/rand"
+        "crypto/sha1"
+        "encoding/base32"
+        "encoding/binary"
+        "fmt"
+        "net/url"
+        "strings"
+    )
+
+    var mftBase32 = base32.StdEncoding.WithPadding(base32.NoPadding)
+
+    // mftTotpAt is the RFC 6238 code (HMAC-SHA1, 6 digits) for time step ``step``.
+    func mftTotpAt(secret []byte, step int64) string {
+        var msg [8]byte
+        binary.BigEndian.PutUint64(msg[:], uint64(step))
+        mac := hmac.New(sha1.New, secret)
+        mac.Write(msg[:])
+        sum := mac.Sum(nil)
+        offset := sum[len(sum)-1] & 0x0f
+        value := (uint32(sum[offset])&0x7f)<<24 | uint32(sum[offset+1])<<16 | uint32(sum[offset+2])<<8 | uint32(sum[offset+3])
+        return fmt.Sprintf("%06d", value%1000000)
+    }
+}
+
+#- managed-file-transfer lib/mft/team.lam ``Totp`` (Digest.equal is
+   Hash.constantTimeEquals there too). -#
+class MftTotp {
+    static func newSecret() -> str {
+        out: str = ""
+        go! {
+            raw := make([]byte, 20)
+            if _, err := mftcryptorand.Read(raw); err == nil {
+                out = mftBase32.EncodeToString(raw)
+            }
+        }
+        return out
+    }
+
+    static func codeAt(secret: str, step: int) -> str {
+        out: str = ""
+        go! {
+            if raw, err := mftBase32.DecodeString(strings.ToUpper(strings.TrimSpace(secret))); err == nil {
+                out = mftTotpAt(raw, int64(step))
+            }
+        }
+        return out
+    }
+
+    static func matchStep(secret: str, code: str, nowUnix: int, lastStep: int) -> int {
+        clean: str = code.replace(" ", "").trim()
+        if len(clean) != 6 {
+            return 0
+        }
+        step: int = nowUnix // 30
+        window: list[int] = [-1, 0, 1]
+        for delta in window {
+            candidate: int = step + delta
+            if candidate > lastStep and Hash.constantTimeEquals(MftTotp.codeAt(secret, candidate), clean) {
+                return candidate
+            }
+        }
+        return 0
+    }
+
+    static func uri(secret: str, issuer: str, account: str) -> str {
+        out: str = ""
+        go! {
+            label := url.PathEscape(issuer + ":" + account)
+            q := url.Values{}
+            q.Set("secret", secret)
+            q.Set("issuer", issuer)
+            q.Set("algorithm", "SHA1")
+            q.Set("digits", "6")
+            q.Set("period", "30")
+            out = "otpauth://totp/" + label + "?" + q.Encode()
+        }
+        return out
+    }
+}
+
+class Checks {
+    func init(self, name: str) {
+        self.name: str = name
+        self.passed: int = 0
+        self.total: int = 0
+    }
+
+    func eq(self, label: str, got: str, want: str) {
+        self.total++
+        if got == want {
+            self.passed++
+        } else {
+            print(f"FAIL {self.name} / {label}: got \"{got}\", want \"{want}\"")
+        }
+    }
+
+    func eqInt(self, label: str, got: int, want: int) {
+        self.eq(label, str(got), str(want))
+    }
+
+    func truth(self, label: str, value: bool) {
+        self.eq(label, str(value), "true")
+    }
+
+    func done(self) {
+        print(f"{self.name}: {self.passed}/{self.total}")
+    }
+}
+
+#- Deterministic pseudo-random numbers (64-bit LCG) for reproducible times. -#
+class Lcg {
+    func init(self, seed: int) {
+        self.state: int = seed
+    }
+
+    func next(self, bound: int) -> int {
+        self.state = (self.state * 6364136223846793005 + 1442695040888963407) & 0x7fffffffffffffff
+        return (self.state >> 17) % bound
+    }
+}
+
+#- MFT's ``Mfa.verify`` recovery-code normalisation. -#
+func mftClean(code: str) -> str {
+    return code.replace(" ", "").replace("-", "").trim().toLower()
+}
+
+func describe(a: OtpAuth) -> str {
+    return f"{a.kind}|{a.issuer}|{a.account}|{a.secret}|{a.algorithm}|{a.digits}|{a.period}"
+}
+
+func main() {
+    totp: Totp = Totp()
+
+    # MFT tests/unit/test_totp.lam, written against the package:
+    #   Totp.codeAt(s, n)            -> Totp().codeAt(s, n)
+    #   Totp.matchStep(s, c, t, last) -> Totp().verify(s, c, t, last)  (0 -> -1)
+    #   Totp.newSecret() / uri(...)  -> Totp.newSecret() / Totp().uri(...)
+    c: Checks = Checks("mft unit test ported")
+    secret: str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    c.eq("T=59", totp.codeAt(secret, 59 // 30), "287082")
+    c.eq("T=1111111109", totp.codeAt(secret, 1111111109 // 30), "081804")
+    c.eq("T=1234567890", totp.codeAt(secret, 1234567890 // 30), "005924")
+    c.eq("T=2000000000", totp.codeAt(secret, 2000000000 // 30), "279037")
+    now: int = 1234567890
+    current: str = totp.codeAt(secret, now // 30)
+    c.eqInt("current code accepted", totp.verify(secret, current, now, 0), now // 30)
+    c.eqInt("previous step accepted (clock skew)", totp.verify(secret, totp.codeAt(secret, now // 30 - 1), now, 0), now // 30 - 1)
+    c.eqInt("codes outside the window refused", totp.verify(secret, totp.codeAt(secret, now // 30 + 2), now, 0), -1)
+    c.eqInt("a used code is refused (replay)", totp.verify(secret, current, now, now // 30), -1)
+    c.eqInt("wrong length refused", totp.verify(secret, "12345", now, 0), -1)
+    c.eqInt("spaces ignored", totp.verify(secret, current[:3] + " " + current[3:], now, 0), now // 30)
+    fresh: str = Totp.newSecret()
+    uri: str = totp.uri(fresh, "MFT", "ops@acme.test")
+    c.truth("160-bit secret, otpauth label and parameters", len(fresh) == 32 and Totp.newSecret() != fresh and uri.startsWith("otpauth://totp/MFT:ops@acme.test?") and uri.contains("secret=" + fresh) and uri.contains("issuer=MFT"))
+    c.done()
+
+    rng: Lcg = Lcg(20261019)
+    secrets: list[str] = []
+    for i in range(100) {
+        # Half the secrets come from each generator: they are interchangeable.
+        secrets.append(MftTotp.newSecret() if i % 2 == 0 else Totp.newSecret())
+    }
+    secrets.append(secret)
+    secrets.append(secret.toLower())
+
+    c = Checks("codes agree")
+    for i in range(2000) {
+        s: str = secrets[i % len(secrets)]
+        step: int = rng.next(100000000)
+        c.eq(f"secret {i % len(secrets)} step {step}", totp.codeAt(s, step), MftTotp.codeAt(s, step))
+    }
+    c.done()
+
+    c = Checks("matched steps agree")
+    for i in range(600) {
+        s: str = secrets[i % len(secrets)]
+        t: int = 1600000000 + rng.next(400000000)
+        step: int = t // 30
+        lastStep: int = 0
+        pick: int = rng.next(4)
+        if pick == 1 {
+            lastStep = step - 1
+        } elif pick == 2 {
+            lastStep = step
+        } elif pick == 3 {
+            lastStep = step + 1
+        }
+        for delta in [-3, -2, -1, 0, 1, 2, 3] {
+            code: str = MftTotp.codeAt(s, step + delta)
+            if delta == 3 {
+                code = code[:3] + " " + code[3:]
+            }
+            if delta == -3 and i % 3 == 0 {
+                code = str(100000 + rng.next(900000))
+            }
+            expected: int = MftTotp.matchStep(s, code, t, lastStep)
+            got: int = totp.verify(s, code, t, lastStep)
+            c.eqInt(f"secret {i % len(secrets)} t {t} last {lastStep} delta {delta}", got, expected if expected > 0 else -1)
+        }
+    }
+    c.done()
+
+    c = Checks("uris agree")
+    accounts: list[str] = ["ops@acme.test", "ada lovelace@example.com", "a+b@example.com", "x:y@example.com", "zoë@example.com"]
+    issuers: list[str] = ["MFT", "Managed File Transfer", "A&B", "Acme/EU", "100% Secure"]
+    for i in range(50) {
+        s: str = secrets[i]
+        account: str = accounts[i % len(accounts)]
+        issuer: str = issuers[(i // len(accounts)) % len(issuers)]
+        theirs: OtpAuth = OtpAuth.parse(MftTotp.uri(s, issuer, account)).unwrap()
+        ours: OtpAuth = OtpAuth.parse(totp.uri(s, issuer, account)).unwrap()
+        c.eq(f"{issuer} / {account}", describe(ours), describe(theirs))
+    }
+    c.done()
+
+    c = Checks("recovery codes agree")
+    for i in range(10) {
+        # Mfa.enable: Ids.token(8) is Crypto.randomToken(8) (URL-safe base64).
+        raw: str = Crypto.randomToken(8).unwrap().toLower().replace("-", "").replace("_", "")
+        code_: str = raw[:10] if len(raw) >= 10 else raw
+        shown: str = code_[:5] + "-" + code_[5:]
+        storedHash: str = Hash.sha256(code_)
+        c.eq("digest equals the stored code_hash", RecoveryCodes.digest(shown), storedHash)
+        c.truth("upper-case input matches", RecoveryCodes.matches(shown.toUpper(), storedHash))
+        c.truth("spaced input matches", RecoveryCodes.matches(code_[:5] + " " + code_[5:], storedHash))
+    }
+    generated: list[str] = RecoveryCodes.generate().unwrap()
+    for code in generated {
+        # New codes keep working with MFT's lookup:
+        # code_hash = Digest.sha256Hex(clean(code)).
+        c.eq("package digest equals MFT lookup", RecoveryCodes.digest(code), Hash.sha256(mftClean(code)))
+        c.eq("upper-case input looks up the same row", Hash.sha256(mftClean(code.toUpper())), RecoveryCodes.digest(code))
+        c.eq("normalize equals MFT clean", RecoveryCodes.normalize(code), mftClean(code))
+    }
+    c.done()
+}

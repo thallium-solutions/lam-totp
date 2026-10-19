@@ -1,0 +1,106 @@
+# Test: RFC 4226 HOTP — the Appendix D test values, dynamic truncation with
+# 6, 7 and 8 digits, SHA-256/SHA-512 keys, counter look-ahead
+# (resynchronisation), malformed input and configuration validation.
+#
+# expect: rfc4226 appendix d: 10/10
+# expect: digits and algorithms: 7/7
+# expect: verify and look-ahead: 9/9
+# expect: malformed input: 8/8
+# expect: validate: 6/6
+# expect: hotp uri: 3/3
+
+from @lam/totp import Hotp, OtpSecret
+from lamerrors import Result
+
+class Checks {
+    func init(self, name: str) {
+        self.name: str = name
+        self.passed: int = 0
+        self.total: int = 0
+    }
+
+    func eq(self, label: str, got: str, want: str) {
+        self.total++
+        if got == want {
+            self.passed++
+        } else {
+            print(f"FAIL {self.name} / {label}: got \"{got}\", want \"{want}\"")
+        }
+    }
+
+    func eqInt(self, label: str, got: int, want: int) {
+        self.eq(label, str(got), str(want))
+    }
+
+    func truth(self, label: str, value: bool) {
+        self.eq(label, str(value), "true")
+    }
+
+    func done(self) {
+        print(f"{self.name}: {self.passed}/{self.total}")
+    }
+}
+
+func main() {
+    # Base32 of the ASCII secret "12345678901234567890" (RFC 4226 / 6238).
+    secret: str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    sha256Secret: str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA"
+
+    c: Checks = Checks("rfc4226 appendix d")
+    expected: list[str] = ["755224", "287082", "359152", "969429", "338314", "254676", "287922", "162583", "399871", "520489"]
+    hotp: Hotp = Hotp()
+    for counter, want in enumerate(expected) {
+        c.eq(f"counter {counter}", hotp.codeAt(secret, counter), want)
+    }
+    c.done()
+
+    c = Checks("digits and algorithms")
+    c.eq("7 digits", Hotp(7).codeAt(secret, 41152263), "9005924")
+    c.eq("8 digits", Hotp(8).codeAt(secret, 41152263), "89005924")
+    c.eq("sha256 6 digits", Hotp(6, "SHA256").codeAt(sha256Secret, 41152263), "819424")
+    c.eq("sha256 spelled sha-256", Hotp(8, "sha-256").codeAt(sha256Secret, 41152263), "91819424")
+    c.eq("algorithm canonicalised", Hotp(6, " Sha-512 ").algorithm, "SHA512")
+    c.eq("counter above 2^32", hotp.codeAt(secret, 1099511627776), "445672")
+    c.eq("hex key via OtpSecret.fromHex", hotp.codeAt(OtpSecret.fromHex("3132333435363738393031323334353637383930").unwrap(), 0), "755224")
+    c.done()
+
+    c = Checks("verify and look-ahead")
+    c.eqInt("exact counter", hotp.verify(secret, "359152", 2), 2)
+    c.eqInt("behind the counter refused", hotp.verify(secret, "287082", 2), -1)
+    c.eqInt("ahead without look-ahead refused", hotp.verify(secret, "969429", 2), -1)
+    c.eqInt("look-ahead finds counter 3", hotp.verify(secret, "969429", 2, 3), 3)
+    c.eqInt("look-ahead upper bound inclusive", hotp.verify(secret, "254676", 2, 3), 5)
+    c.eqInt("beyond look-ahead refused", hotp.verify(secret, "287922", 2, 3), -1)
+    c.eqInt("spaces ignored", hotp.verify(secret, " 755 224 ", 0), 0)
+    c.eqInt("negative look-ahead means none", hotp.verify(secret, "287082", 0, -5), -1)
+    c.eqInt("8-digit verify", Hotp(8).verify(secret, "89005924", 41152260, 5), 41152263)
+    c.done()
+
+    c = Checks("malformed input")
+    c.eq("invalid base32 secret", hotp.codeAt("not base32!", 0), "")
+    c.eq("empty secret", hotp.codeAt("", 0), "")
+    c.eq("negative counter", hotp.codeAt(secret, -1), "")
+    c.eq("unsupported algorithm", Hotp(6, "MD5").codeAt(secret, 0), "")
+    c.eq("5 digits unsupported", Hotp(5).codeAt(secret, 0), "")
+    c.eqInt("wrong length code", hotp.verify(secret, "75522", 0), -1)
+    c.eqInt("non-digit code", hotp.verify(secret, "75522a", 0), -1)
+    c.eqInt("invalid secret never matches", hotp.verify("!!!!", "755224", 0), -1)
+    c.done()
+
+    c = Checks("validate")
+    c.truth("defaults valid", hotp.validate().ok())
+    c.truth("sha512 8 digits valid", Hotp(8, "SHA512").validate().ok())
+    bad: Result[bool] = Hotp(9).validate()
+    c.truth("9 digits rejected", not bad.ok())
+    c.eq("error kind", bad.error.kind, "OtpConfigError")
+    c.truth("error names the digits", bad.error.message.contains("digits"))
+    c.truth("md5 rejected", Hotp(6, "md5").validate().error.message.contains("MD5"))
+    c.done()
+
+    c = Checks("hotp uri")
+    uri: str = hotp.uri(secret, "ACME", "ada@example.com", 7)
+    c.eq("full uri", uri, "otpauth://hotp/ACME:ada@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=ACME&algorithm=SHA1&digits=6&counter=7")
+    c.truth("no period for hotp", not uri.contains("period="))
+    c.eq("default counter 0", Hotp(8, "SHA256").uri("gezd gnbv", "", "bob"), "otpauth://hotp/bob?secret=GEZDGNBV&algorithm=SHA256&digits=8&counter=0")
+    c.done()
+}

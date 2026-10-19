@@ -1,0 +1,193 @@
+# Test: composed MFA scenario — an in-memory account store (a class behind
+# an interface) enrols users with a fresh secret, an otpauth:// link and a
+# QR code data: URI; an "authenticator app" re-parses the link it scanned;
+# sign-ins verify codes with the window and the replay guard while the
+# clock advances; recovery codes are generated, stored as salted hashes and
+# consumed once. Exercises Result/?/do-catch propagation, match/case on
+# error kinds, lambdas, comprehensions, dicts of class instances and
+# optional/named arguments across the package boundary.
+#
+# expect: PASS 1 enrolment returns a secret, link and QR code
+# expect: PASS 2 the QR code holds the link at level M
+# expect: PASS 3 the authenticator reads the link back
+# expect: PASS 4 a wrong code does not enable MFA
+# expect: PASS 5 the current code enables MFA once
+# expect: PASS 6 the same code cannot sign in again
+# expect: PASS 7 the next step signs in after the clock moves
+# expect: PASS 8 a code from before the last sign-in is refused
+# expect: PASS 9 clock skew of one step is tolerated
+# expect: PASS 10 recovery codes sign in exactly once each
+# expect: PASS 11 errors propagate with their kinds
+# expect: PASS 12 a SHA-256 8-digit 60 s account works end to end
+# expect: PASS 13 accounts do not share state
+# expect: 13 passed, 0 failed, 13 total
+
+from @lam/totp import Totp, OtpAuth, QrCode, RecoveryCodes
+from lamerrors import Result, Error
+
+interface SecondFactor {
+    func check(self, email: str, code: str, nowUnix: int) -> Result[str]
+}
+
+class Account {
+    func init(self, email: str, secret: str, totp: Totp) {
+        self.email: str = email
+        self.secret: str = secret
+        self.totp: Totp = totp
+        self.enabled: bool = false
+        self.lastStep: int = 0
+        self.recoveryHashes: list[str] = []
+    }
+}
+
+class Enrolment {
+    func init(self, secret: str, link: str, qr: QrCode) {
+        self.secret: str = secret
+        self.link: str = link
+        self.qr: QrCode = qr
+    }
+}
+
+class MfaStore {
+    func init(self, issuer: str) {
+        self.issuer: str = issuer
+        self.accounts: dict[str, Account] = {}
+    }
+
+    func begin(self, email: str, totp: Totp = Totp()) -> Result[Enrolment] {
+        _ = totp.validate()?
+        secret: str = Totp.newSecret()
+        self.accounts[email] = Account(email, secret, totp)
+        link: str = totp.uri(secret, self.issuer, email)
+        qr: QrCode = QrCode.encode(link, ecc = "M", maxVersion = 10)?
+        return Result.Ok(Enrolment(secret, link, qr))
+    }
+
+    func account(self, email: str) -> Result[Account] {
+        if email not in self.accounts {
+            return Result.Err(Error("UnknownAccount", f"no account {email}"))
+        }
+        return Result.Ok(self.accounts[email])
+    }
+
+    #- Accepts a TOTP code (once per step); returns how the user signed in. -#
+    func check(self, email: str, code: str, nowUnix: int) -> Result[str] {
+        acct: Account = self.account(email)?
+        step: int = acct.totp.verify(acct.secret, code, nowUnix, acct.lastStep)
+        if step >= 0 {
+            acct.lastStep = step
+            return Result.Ok("totp")
+        }
+        if acct.enabled {
+            left: list[str] = RecoveryCodes.consume(code, acct.recoveryHashes)?
+            acct.recoveryHashes = left
+            return Result.Ok("recovery")
+        }
+        return Result.Err(Error("InvalidCode", "the code is not valid"))
+    }
+
+    func enable(self, email: str, code: str, nowUnix: int) -> Result[list[str]] {
+        _ = self.check(email, code, nowUnix)?
+        acct: Account = self.account(email)?
+        codes: list[str] = RecoveryCodes.generate(count = 6)?
+        acct.recoveryHashes = [RecoveryCodes.hash(c) for c in codes]
+        acct.enabled = true
+        return Result.Ok(codes)
+    }
+}
+
+func signIn(factor: SecondFactor, email: str, code: str, nowUnix: int) -> str {
+    r: Result[str] = factor.check(email, code, nowUnix)
+    if r.ok() {
+        return r.unwrap()
+    }
+    match r.error.kind {
+        case "InvalidCode" | "InvalidRecoveryCode" {
+            return "refused"
+        }
+        case "UnknownAccount" {
+            return "unknown"
+        }
+        case other {
+            return f"error {other}"
+        }
+    }
+    return "unreachable"
+}
+
+class Report {
+    func init(self) {
+        self.passed: int = 0
+        self.failed: int = 0
+    }
+
+    func check(self, n: int, label: str, ok: bool) {
+        if ok {
+            self.passed++
+            print(f"PASS {n} {label}")
+        } else {
+            self.failed++
+            print(f"FAIL {n} {label}")
+        }
+    }
+}
+
+func main() {
+    report: Report = Report()
+    store: MfaStore = MfaStore("ACME Files")
+    t0: int = 1760000000
+    totp: Totp = Totp()
+
+    do {
+        enrolment: Enrolment = store.begin("ada@example.com")?
+        report.check(1, "enrolment returns a secret, link and QR code", len(enrolment.secret) == 32 and enrolment.link.startsWith("otpauth://totp/ACME%20Files:ada@example.com?secret=" + enrolment.secret) and enrolment.qr.toDataUri().startsWith("data:image/svg+xml;base64,"))
+        report.check(2, "the QR code holds the link at level M", enrolment.qr.ecc == "M" and enrolment.qr.version <= 10 and len(enrolment.link) <= QrCode.capacity(enrolment.qr.version, "M"))
+
+        # The authenticator app scanned the code: it only knows the link.
+        app: OtpAuth = OtpAuth.parse(enrolment.link)?
+        appTotp: Totp = app.totp()
+        codeAt: func(int) -> str = lambda unix: appTotp.code(app.secret, unix)
+        report.check(3, "the authenticator reads the link back", app.issuer == "ACME Files" and app.account == "ada@example.com" and app.secret == enrolment.secret and app.digits == 6 and app.period == 30)
+
+        wrong: Result[list[str]] = store.enable("ada@example.com", "000000" if codeAt(t0) != "000000" else "111111", t0)
+        report.check(4, "a wrong code does not enable MFA", not wrong.ok() and wrong.error.kind == "InvalidCode")
+
+        recovery: list[str] = store.enable("ada@example.com", codeAt(t0), t0)?
+        acct: Account = store.account("ada@example.com")?
+        report.check(5, "the current code enables MFA once", acct.enabled and len(recovery) == 6 and acct.lastStep == totp.stepAt(t0))
+
+        report.check(6, "the same code cannot sign in again", signIn(store, "ada@example.com", codeAt(t0), t0 + 10) == "refused")
+
+        t1: int = t0 + 30
+        report.check(7, "the next step signs in after the clock moves", signIn(store, "ada@example.com", codeAt(t1), t1) == "totp" and acct.lastStep == totp.stepAt(t1))
+
+        report.check(8, "a code from before the last sign-in is refused", signIn(store, "ada@example.com", codeAt(t0), t1) == "refused")
+
+        # The phone is one step behind the server; then one step ahead.
+        t2: int = t1 + 60
+        behind: str = signIn(store, "ada@example.com", codeAt(t2 - 30), t2)
+        t3: int = t2 + 60
+        ahead: str = signIn(store, "ada@example.com", codeAt(t3 + 30), t3)
+        report.check(9, "clock skew of one step is tolerated", behind == "totp" and ahead == "totp" and acct.lastStep == totp.stepAt(t3) + 1)
+
+        outcomes: list[str] = [signIn(store, "ada@example.com", code.toUpper(), t3) for code in recovery]
+        again: str = signIn(store, "ada@example.com", recovery[0], t3)
+        report.check(10, "recovery codes sign in exactly once each", not outcomes.any(lambda o: o != "recovery") and again == "refused" and len(acct.recoveryHashes) == 0)
+
+        unknown: str = signIn(store, "bob@example.com", "123456", t3)
+        badConfig: Result[Enrolment] = store.begin("eve@example.com", Totp(9))
+        report.check(11, "errors propagate with their kinds", unknown == "unknown" and not badConfig.ok() and badConfig.error.kind == "OtpConfigError")
+
+        strong: Enrolment = store.begin("grace@example.com", Totp(digits = 8, period = 60, algorithm = "SHA256"))?
+        strongApp: OtpAuth = OtpAuth.parse(strong.link)?
+        strongCode: str = strongApp.totp().code(strongApp.secret, t0)
+        report.check(12, "a SHA-256 8-digit 60 s account works end to end", strongApp.algorithm == "SHA256" and len(strongCode) == 8 and signIn(store, "grace@example.com", strongCode, t0 + 59) == "totp" and signIn(store, "grace@example.com", strongCode, t0 + 59) == "refused")
+
+        grace: Account = store.account("grace@example.com")?
+        report.check(13, "accounts do not share state", grace.secret != acct.secret and grace.lastStep == Totp(8, 60).stepAt(t0) and not grace.enabled and acct.enabled)
+    } catch err {
+        print(f"unexpected error: {err.kind}: {err.message}")
+    }
+
+    print(f"{report.passed} passed, {report.failed} failed, {report.passed + report.failed} total")
+}

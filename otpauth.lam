@@ -1,0 +1,219 @@
+# @lam/totp — otpauth:// provisioning URIs (Google Authenticator "Key Uri
+# Format"), building and parsing.
+#
+#     otpauth://totp/ACME%20Co:ada@example.com?secret=JBSWY3DPEHPK3PXP
+#         &issuer=ACME%20Co&algorithm=SHA1&digits=6&period=30
+#
+# Building percent-encodes the issuer and account separately (a ':' inside
+# either becomes %3A), keeps '@' readable and writes spaces as %20, never
+# '+'. Parsing accepts a literal ':' or %3A between issuer and account,
+# optional spaces before the account, '+' or %20 for spaces in the query,
+# case-insensitive scheme/type/algorithm names and Base32 secrets in any
+# case; the ``issuer`` parameter wins over the label prefix.
+
+from lamerrors import Result, Error
+from .otp import Hotp, OtpSecret, Totp
+from .qrcode import QrCode
+
+go! {
+    import (
+        "net/url"
+        "strconv"
+        "strings"
+    )
+
+    type totpParsedUri struct {
+        kind      string
+        secret    string
+        issuer    string
+        account   string
+        algorithm string
+        digits    int
+        period    int
+        counter   int
+        image     string
+        problem   string
+    }
+
+    func totpParseInt(values url.Values, name string, fallback int, required bool) (int, string) {
+        raw, present := values[name]
+        if !present || len(raw) == 0 {
+            if required {
+                return 0, "missing " + name + " parameter"
+            }
+            return fallback, ""
+        }
+        n, err := strconv.Atoi(strings.TrimSpace(raw[0]))
+        if err != nil {
+            return 0, name + " is not an integer: " + strconv.Quote(raw[0])
+        }
+        return n, ""
+    }
+
+    func totpParseUri(text string) totpParsedUri {
+        out := totpParsedUri{}
+        const scheme = "otpauth://"
+        text = strings.TrimSpace(text)
+        if len(text) < len(scheme) || !strings.EqualFold(text[:len(scheme)], scheme) {
+            out.problem = "not an otpauth:// URI"
+            return out
+        }
+        rest := text[len(scheme):]
+        if hash := strings.IndexByte(rest, '#'); hash >= 0 {
+            rest = rest[:hash]
+        }
+        rawQuery := ""
+        if q := strings.IndexByte(rest, '?'); q >= 0 {
+            rawQuery = rest[q+1:]
+            rest = rest[:q]
+        }
+        slash := strings.IndexByte(rest, '/')
+        if slash < 0 {
+            out.problem = "missing label (otpauth://TYPE/LABEL?...)"
+            return out
+        }
+        out.kind = strings.ToLower(rest[:slash])
+        if out.kind != "totp" && out.kind != "hotp" {
+            out.problem = "unsupported OTP type " + strconv.Quote(rest[:slash]) + " (use totp or hotp)"
+            return out
+        }
+        rawLabel := rest[slash+1:]
+        rawIssuer, rawAccount := "", rawLabel
+        if colon := strings.IndexByte(rawLabel, ':'); colon >= 0 {
+            rawIssuer, rawAccount = rawLabel[:colon], rawLabel[colon+1:]
+        } else if enc := strings.Index(strings.ToUpper(rawLabel), "%3A"); enc >= 0 {
+            rawIssuer, rawAccount = rawLabel[:enc], rawLabel[enc+3:]
+        }
+        labelIssuer, err := url.PathUnescape(rawIssuer)
+        if err != nil {
+            out.problem = "malformed percent-encoding in the label"
+            return out
+        }
+        account, err := url.PathUnescape(rawAccount)
+        if err != nil {
+            out.problem = "malformed percent-encoding in the label"
+            return out
+        }
+        out.account = strings.TrimLeft(account, " ")
+        values, err := url.ParseQuery(rawQuery)
+        if err != nil {
+            out.problem = "malformed query string"
+            return out
+        }
+        out.secret = values.Get("secret")
+        out.issuer = labelIssuer
+        if issuers, ok := values["issuer"]; ok && len(issuers) > 0 && issuers[0] != "" {
+            out.issuer = issuers[0]
+        }
+        out.algorithm = "SHA1"
+        if alg := values.Get("algorithm"); alg != "" {
+            out.algorithm = totpAlgorithmOr(alg)
+        }
+        var problem string
+        if out.digits, problem = totpParseInt(values, "digits", 6, false); problem != "" {
+            out.problem = problem
+            return out
+        }
+        if out.period, problem = totpParseInt(values, "period", 30, false); problem != "" {
+            out.problem = problem
+            return out
+        }
+        if out.counter, problem = totpParseInt(values, "counter", 0, out.kind == "hotp"); problem != "" {
+            out.problem = problem
+            return out
+        }
+        out.image = values.Get("image")
+        return out
+    }
+}
+
+#- The settings carried by an ``otpauth://`` URI. ``kind`` is ``"totp"`` or
+   ``"hotp"``; ``period`` applies to TOTP and ``counter`` to HOTP. -#
+class OtpAuth {
+    func init(self, secret: str, issuer: str = "", account: str = "", kind: str = "totp", algorithm: str = "SHA1", digits: int = 6, period: int = 30, counter: int = 0, image: str = "") {
+        self.kind: str = kind.toLower()
+        self.secret: str = secret
+        self.issuer: str = issuer
+        self.account: str = account
+        self.algorithm: str = go!(totpAlgorithmOr(algorithm))
+        self.digits: int = digits
+        self.period: int = period
+        self.counter: int = counter
+        self.image: str = image
+    }
+
+    #- Parses and validates a provisioning URI. Errors are ``OtpAuthError``
+       (syntax, missing values) or ``OtpSecretError`` / ``OtpConfigError``
+       from ``validate``. The secret is returned in canonical form. -#
+    static func parse(uri: str) -> Result[OtpAuth] {
+        problem: str = ""
+        kind: str = ""
+        secret: str = ""
+        issuer: str = ""
+        account: str = ""
+        algorithm: str = ""
+        digits: int = 0
+        period: int = 0
+        counter: int = 0
+        image: str = ""
+        go! {
+            parsed := totpParseUri(uri)
+            problem = parsed.problem
+            kind, secret, issuer, account = parsed.kind, parsed.secret, parsed.issuer, parsed.account
+            algorithm, digits, period, counter, image = parsed.algorithm, parsed.digits, parsed.period, parsed.counter, parsed.image
+        }
+        if problem != "" {
+            return Result.Err(Error("OtpAuthError", problem))
+        }
+        if secret == "" {
+            return Result.Err(Error("OtpAuthError", "missing secret parameter"))
+        }
+        if account == "" {
+            return Result.Err(Error("OtpAuthError", "missing account name in the label"))
+        }
+        auth: OtpAuth = OtpAuth(secret, issuer, account, kind, algorithm, digits, period, counter, image)
+        _ = auth.validate()?
+        auth.secret = OtpSecret.normalize(secret)
+        return Result.Ok(auth)
+    }
+
+    #- ``Ok(true)`` when the type, secret, algorithm, digits, period and
+       counter are usable. -#
+    func validate(self) -> Result[bool] {
+        if self.kind != "totp" and self.kind != "hotp" {
+            return Result.Err(Error("OtpConfigError", f"unsupported OTP type {self.kind} (use totp or hotp)"))
+        }
+        if not OtpSecret.isValid(self.secret) {
+            return Result.Err(Error("OtpSecretError", "the secret is not valid Base32 (RFC 4648: A-Z and 2-7, spaces and padding allowed)"))
+        }
+        if self.kind == "hotp" {
+            if self.counter < 0 {
+                return Result.Err(Error("OtpConfigError", "counter must not be negative"))
+            }
+            return Hotp(self.digits, self.algorithm).validate()
+        }
+        return Totp(self.digits, self.period, self.algorithm).validate()
+    }
+
+    #- The provisioning URI (``otpauth://totp/...`` or ``otpauth://hotp/...``). -#
+    func toUri(self) -> str {
+        return go!(totpBuildUri(s.Kind, s.Secret, s.Issuer, s.Account, s.Algorithm, s.Digits, s.Period, s.Counter, s.Image))
+    }
+
+    #- A ``Totp`` with this URI's digits, period and algorithm. -#
+    func totp(self) -> Totp {
+        return Totp(self.digits, self.period, self.algorithm)
+    }
+
+    #- A ``Hotp`` with this URI's digits and algorithm (the counter stays in
+       ``counter``). -#
+    func hotp(self) -> Hotp {
+        return Hotp(self.digits, self.algorithm)
+    }
+
+    #- The URI as a QR code (``ecc`` level, default M) for enrolment
+       screens: ``auth.qrCode()?.toDataUri()``. -#
+    func qrCode(self, ecc: str = "M") -> Result[QrCode] {
+        return QrCode.encode(self.toUri(), ecc)
+    }
+}

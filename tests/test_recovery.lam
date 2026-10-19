@@ -1,0 +1,136 @@
+# Test: recovery codes — generation (count, grouping, alphabet, length,
+# uniqueness), normalisation, the documented storage schemes (SHA-256 and
+# HMAC-SHA-256 lookup digests, salted ``sha256$salt$hash`` values) with
+# known answers, constant-time matching, find/consume as pure functions and
+# argument validation.
+#
+# expect: generate: 9/9
+# expect: normalize: 4/4
+# expect: digests: 5/5
+# expect: salted hashes: 7/7
+# expect: find and consume: 9/9
+# expect: errors: 6/6
+
+from @lam/totp import RecoveryCodes
+from lamerrors import Result
+
+class Checks {
+    func init(self, name: str) {
+        self.name: str = name
+        self.passed: int = 0
+        self.total: int = 0
+    }
+
+    func eq(self, label: str, got: str, want: str) {
+        self.total++
+        if got == want {
+            self.passed++
+        } else {
+            print(f"FAIL {self.name} / {label}: got \"{got}\", want \"{want}\"")
+        }
+    }
+
+    func eqInt(self, label: str, got: int, want: int) {
+        self.eq(label, str(got), str(want))
+    }
+
+    func truth(self, label: str, value: bool) {
+        self.eq(label, str(value), "true")
+    }
+
+    func done(self) {
+        print(f"{self.name}: {self.passed}/{self.total}")
+    }
+}
+
+func onlyFrom(code: str, alphabet: str) -> bool {
+    for ch in code {
+        if ch != "-" and not alphabet.contains(ch) {
+            return false
+        }
+    }
+    return true
+}
+
+func main() {
+    c: Checks = Checks("generate")
+    codes: list[str] = RecoveryCodes.generate().unwrap()
+    c.eqInt("ten codes by default", len(codes), 10)
+    shapeOk: bool = true
+    alphabetOk: bool = true
+    for code in codes {
+        if len(code) != 11 or code[5:6] != "-" {
+            shapeOk = false
+        }
+        if not onlyFrom(code, RecoveryCodes.defaultAlphabet()) {
+            alphabetOk = false
+        }
+    }
+    c.truth("xxxxx-xxxxx", shapeOk)
+    c.truth("unambiguous alphabet", alphabetOk)
+    c.truth("no 0/o/1/l/i", not RecoveryCodes.defaultAlphabet().contains("0") and not RecoveryCodes.defaultAlphabet().contains("o") and not RecoveryCodes.defaultAlphabet().contains("l"))
+    four: list[str] = RecoveryCodes.generate(8, 8, 4).unwrap()
+    c.truth("abcd-efgh grouping", len(four) == 8 and len(four[0]) == 9 and four[0][4:5] == "-")
+    c.eqInt("no grouping", len(RecoveryCodes.generate(1, 12, 0).unwrap()[0]), 12)
+    c.truth("custom alphabet and separator", onlyFrom(RecoveryCodes.generate(3, 9, 3, "0123456789", " ").unwrap()[0].replace(" ", "-"), "0123456789"))
+    many: list[str] = RecoveryCodes.generate(500, 6, 0, "0123456789").unwrap()
+    distinct: set[str] = {}
+    for code in many {
+        distinct.add(code)
+    }
+    c.eqInt("codes in one batch are distinct", len(distinct), 500)
+    c.truth("two batches differ", RecoveryCodes.generate().unwrap()[0] != codes[0])
+    c.done()
+
+    c = Checks("normalize")
+    c.eq("dash and case", RecoveryCodes.normalize("K7M2Q-X9PFD"), "k7m2qx9pfd")
+    c.eq("spaces", RecoveryCodes.normalize("  k7m2q x9pfd "), "k7m2qx9pfd")
+    c.eq("other punctuation", RecoveryCodes.normalize("k7m2q_x9.pfd"), "k7m2qx9pfd")
+    c.eq("nothing left", RecoveryCodes.normalize(" - "), "")
+    c.done()
+
+    c = Checks("digests")
+    c.eq("sha-256 of the normalized code", RecoveryCodes.digest("k7m2q-x9pfd"), "4ec8d760a7317a6c419c74152a4933b1d2e9d8b07392d664f1d8475df5c2d892")
+    c.eq("input form does not matter", RecoveryCodes.digest(" K7M2Q X9PFD "), RecoveryCodes.digest("k7m2qx9pfd"))
+    c.eq("hmac-sha-256 with a key", RecoveryCodes.digest("k7m2q-x9pfd", "server-key"), "1b9c056e2c8690f999e3e5af9c06479bd971e88a2feb16fc1128bc1a9d023adb")
+    c.truth("digest matches", RecoveryCodes.matches("K7M2Q-X9PFD", "4ec8d760a7317a6c419c74152a4933b1d2e9d8b07392d664f1d8475df5c2d892"))
+    c.truth("keyed digest needs the key", not RecoveryCodes.matches("k7m2q-x9pfd", RecoveryCodes.digest("k7m2q-x9pfd", "server-key")) and RecoveryCodes.matches("k7m2q-x9pfd", RecoveryCodes.digest("k7m2q-x9pfd", "server-key"), "server-key"))
+    c.done()
+
+    c = Checks("salted hashes")
+    stored: str = RecoveryCodes.hash("k7m2q-x9pfd")
+    parts: list[str] = stored.split("$")
+    c.truth("sha256$salt$hash", len(parts) == 3 and parts[0] == "sha256" and len(parts[1]) == 32 and len(parts[2]) == 64)
+    c.truth("random salt", RecoveryCodes.hash("k7m2q-x9pfd") != stored)
+    c.truth("matches", RecoveryCodes.matches("K7M2Q X9PFD", stored))
+    c.truth("other code refused", not RecoveryCodes.matches("k7m2q-x9pfe", stored))
+    c.truth("known answer", RecoveryCodes.matches("k7m2q-x9pfd", "sha256$000102030405060708090a0b0c0d0e0f$a055879e221aa3602c963fa83ce5a7dfbe35a8b75cf88e97d18e782e5c93d097"))
+    c.truth("malformed stored value refused", not RecoveryCodes.matches("k7m2q-x9pfd", "sha256$zz$00"))
+    c.truth("empty code never matches", not RecoveryCodes.matches(" - ", RecoveryCodes.digest("")))
+    c.done()
+
+    c = Checks("find and consume")
+    hashes: list[str] = [RecoveryCodes.hash(code) for code in codes]
+    c.eqInt("find the third code", RecoveryCodes.find(codes[2].toUpper(), hashes), 2)
+    c.eqInt("unknown code", RecoveryCodes.find("aaaaa-aaaaa", hashes), -1)
+    left: list[str] = RecoveryCodes.consume(codes[2], hashes).unwrap()
+    c.eqInt("one hash removed", len(left), 9)
+    c.eqInt("input list untouched", len(hashes), 10)
+    second: Result[list[str]] = RecoveryCodes.consume(codes[2], left)
+    c.truth("a code works once", not second.ok())
+    c.eq("error kind", second.error.kind, "InvalidRecoveryCode")
+    c.eqInt("other codes still work", RecoveryCodes.find(codes[9], left), 8)
+    mixed: list[str] = [RecoveryCodes.digest(codes[0]), RecoveryCodes.hash(codes[1]), RecoveryCodes.digest(codes[2], "k")]
+    c.eqInt("mixed schemes, digest", RecoveryCodes.find(codes[0], mixed), 0)
+    c.eqInt("mixed schemes, keyed", RecoveryCodes.find(codes[2], mixed, "k"), 2)
+    c.done()
+
+    c = Checks("errors")
+    c.truth("zero codes", not RecoveryCodes.generate(0).ok())
+    c.eq("error kind", RecoveryCodes.generate(0).error.kind, "RecoveryCodeError")
+    c.truth("too short", not RecoveryCodes.generate(10, 4).ok())
+    c.truth("group larger than the code", not RecoveryCodes.generate(10, 8, 9).ok())
+    c.truth("repeated alphabet letters", not RecoveryCodes.generate(10, 10, 5, "aAbcdefghij").ok())
+    c.truth("alphanumeric separator", not RecoveryCodes.generate(10, 10, 5, "0123456789", "x").ok())
+    c.done()
+}

@@ -1,0 +1,250 @@
+# @lam/totp — one-time recovery codes.
+#
+# Pure functions: the application stores the hashes (never the codes) in
+# its own table and marks a code used when ``find`` / ``consume`` matches.
+#
+# Two storage schemes are supported:
+#
+# * Lookup digests — ``digest(code, key)``: HMAC-SHA-256 of the normalized
+#   code under an application secret ``key`` (or plain SHA-256 when ``key``
+#   is ``""``), hex. Deterministic, so the table can be queried with
+#   ``WHERE code_hash = ?`` and a unique index; with a key a stolen table
+#   cannot be brute-forced offline. ``digest(code)`` without a key equals
+#   the SHA-256 hex digest that managed-file-transfer stores today.
+# * Salted hashes — ``hash(code)``: ``sha256$<salt hex>$<hex>`` with a
+#   random 16-byte salt per code. Load the account's unused hashes and call
+#   ``find`` / ``consume``.
+#
+# Codes are normalized before hashing (``normalize``): lower case, ASCII
+# letters and digits only, so "ABCDE-FGHIJ", "abcde fghij" and "abcdefghij"
+# are the same code.
+
+from lamerrors import Result, Error
+
+go! {
+    import (
+        "crypto/hmac"
+        totprcrand "crypto/rand"
+        "crypto/sha256"
+        "crypto/subtle"
+        "encoding/hex"
+        "strconv"
+        "strings"
+    )
+
+    func totpRecoveryNormalize(code string) string {
+        var b strings.Builder
+        for i := 0; i < len(code); i++ {
+            c := code[i]
+            switch {
+            case c >= 'A' && c <= 'Z':
+                b.WriteByte(c - 'A' + 'a')
+            case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'):
+                b.WriteByte(c)
+            }
+        }
+        return b.String()
+    }
+
+    func totpRecoveryDigest(code string, key string) string {
+        normalized := totpRecoveryNormalize(code)
+        if key == "" {
+            sum := sha256.Sum256([]byte(normalized))
+            return hex.EncodeToString(sum[:])
+        }
+        mac := hmac.New(sha256.New, []byte(key))
+        mac.Write([]byte(normalized))
+        return hex.EncodeToString(mac.Sum(nil))
+    }
+
+    func totpRecoverySalted(code string, salt []byte) string {
+        sum := sha256.Sum256(append(append([]byte{}, salt...), []byte(totpRecoveryNormalize(code))...))
+        return "sha256$" + hex.EncodeToString(salt) + "$" + hex.EncodeToString(sum[:])
+    }
+
+    func totpRecoveryHash(code string) string {
+        salt := make([]byte, 16)
+        if _, err := totprcrand.Read(salt); err != nil {
+            panic("@lam/totp: crypto/rand failed: " + err.Error())
+        }
+        return totpRecoverySalted(code, salt)
+    }
+
+    func totpRecoveryMatches(code string, stored string, key string) bool {
+        if totpRecoveryNormalize(code) == "" {
+            return false
+        }
+        var expected string
+        if strings.HasPrefix(stored, "sha256$") {
+            parts := strings.Split(stored, "$")
+            if len(parts) != 3 {
+                return false
+            }
+            salt, err := hex.DecodeString(parts[1])
+            if err != nil || len(salt) == 0 {
+                return false
+            }
+            expected = totpRecoverySalted(code, salt)
+        } else {
+            expected = totpRecoveryDigest(code, key)
+            stored = strings.ToLower(stored)
+        }
+        return len(expected) == len(stored) && subtle.ConstantTimeCompare([]byte(expected), []byte(stored)) == 1
+    }
+
+    // totpRecoveryFind checks every stored hash (no early exit) and returns
+    // the index of the first match or -1.
+    func totpRecoveryFind(code string, stored []string, key string) int {
+        found := -1
+        for i, h := range stored {
+            if totpRecoveryMatches(code, h, key) && found < 0 {
+                found = i
+            }
+        }
+        return found
+    }
+
+    func totpRecoveryProblem(count int, length int, groupSize int, alphabet string) string {
+        if count < 1 || count > 1000 {
+            return "count must be between 1 and 1000, not " + strconv.Itoa(count)
+        }
+        if length < 6 || length > 64 {
+            return "length must be between 6 and 64, not " + strconv.Itoa(length)
+        }
+        if groupSize < 0 || groupSize > length {
+            return "groupSize must be between 0 (no grouping) and the length"
+        }
+        seen := map[byte]bool{}
+        for i := 0; i < len(alphabet); i++ {
+            c := alphabet[i]
+            lower := c
+            if c >= 'A' && c <= 'Z' {
+                lower = c - 'A' + 'a'
+            }
+            if !((lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9')) {
+                return "the alphabet may only contain ASCII letters and digits"
+            }
+            if seen[lower] {
+                return "the alphabet repeats " + strconv.Quote(string(c)) + " (codes are case-insensitive)"
+            }
+            seen[lower] = true
+        }
+        if len(alphabet) < 10 {
+            return "the alphabet needs at least 10 distinct characters"
+        }
+        return ""
+    }
+
+    // totpRecoveryCode draws ``length`` characters uniformly from
+    // ``alphabet`` (rejection sampling over crypto/rand bytes) and inserts
+    // ``separator`` every ``groupSize`` characters.
+    func totpRecoveryCode(length int, groupSize int, alphabet string, separator string) string {
+        limit := 256 - 256%len(alphabet)
+        chars := make([]byte, 0, length)
+        buf := make([]byte, length*2)
+        for len(chars) < length {
+            if _, err := totprcrand.Read(buf); err != nil {
+                panic("@lam/totp: crypto/rand failed: " + err.Error())
+            }
+            for _, r := range buf {
+                if int(r) < limit && len(chars) < length {
+                    chars = append(chars, alphabet[int(r)%len(alphabet)])
+                }
+            }
+        }
+        if groupSize <= 0 || separator == "" {
+            return string(chars)
+        }
+        var b strings.Builder
+        for i, c := range chars {
+            if i > 0 && i%groupSize == 0 {
+                b.WriteString(separator)
+            }
+            b.WriteByte(c)
+        }
+        return b.String()
+    }
+}
+
+#- Generation, normalization, hashing and verification of recovery codes. -#
+class RecoveryCodes {
+    #- Default alphabet: lower-case letters and digits without the easily
+       confused 0/o, 1/l/i (31 symbols, ~4.95 bits each). -#
+    static func defaultAlphabet() -> str {
+        return "23456789abcdefghjkmnpqrstuvwxyz"
+    }
+
+    #- ``count`` distinct random codes of ``length`` characters drawn
+       uniformly from ``alphabet``, shown in groups of ``groupSize`` joined
+       by ``separator`` (default ``k7m2q-x9pfd``: 10 characters, ~49 bits).
+       ``groupSize`` 0 disables grouping. The separator must not be a letter
+       or digit. Errors are ``RecoveryCodeError``. -#
+    static func generate(count: int = 10, length: int = 10, groupSize: int = 5, alphabet: str = "23456789abcdefghjkmnpqrstuvwxyz", separator: str = "-") -> Result[list[str]] {
+        problem: str = go!(totpRecoveryProblem(count, length, groupSize, alphabet))
+        if problem == "" and RecoveryCodes.normalize(separator) != "" {
+            problem = "the separator must not contain letters or digits"
+        }
+        if problem != "" {
+            return Result.Err(Error("RecoveryCodeError", problem))
+        }
+        codes: list[str] = []
+        seen: set[str] = {}
+        while len(codes) < count {
+            code: str = go!(totpRecoveryCode(length, groupSize, alphabet, separator))
+            key: str = RecoveryCodes.normalize(code)
+            if key in seen {
+                continue
+            }
+            seen.add(key)
+            codes.append(code)
+        }
+        return Result.Ok(codes)
+    }
+
+    #- Lower case, ASCII letters and digits only (spaces, dashes and other
+       punctuation dropped). -#
+    static func normalize(code: str) -> str {
+        return go!(totpRecoveryNormalize(code))
+    }
+
+    #- Deterministic lookup digest (hex): HMAC-SHA-256 of the normalized
+       code under ``key``, or SHA-256 when ``key`` is ``""``. -#
+    static func digest(code: str, key: str = "") -> str {
+        return go!(totpRecoveryDigest(code, key))
+    }
+
+    #- Salted storage hash ``sha256$<32 hex salt>$<64 hex>``; a new random
+       salt on every call. -#
+    static func hash(code: str) -> str {
+        return go!(totpRecoveryHash(code))
+    }
+
+    #- Whether ``code`` matches ``stored`` (a ``hash`` value, or a ``digest``
+       made with the same ``key``), in constant time. -#
+    static func matches(code: str, stored: str, key: str = "") -> bool {
+        return go!(totpRecoveryMatches(code, stored, key))
+    }
+
+    #- Index in ``stored`` of the hash that ``code`` matches, or -1. Every
+       entry is checked. -#
+    static func find(code: str, stored: list[str], key: str = "") -> int {
+        return go!(totpRecoveryFind(code, stored, key))
+    }
+
+    #- ``stored`` without the hash that ``code`` matches, or
+       ``Err(InvalidRecoveryCode)``. Persist the shorter list (or mark that
+       row used) atomically so a code works only once. -#
+    static func consume(code: str, stored: list[str], key: str = "") -> Result[list[str]] {
+        index: int = RecoveryCodes.find(code, stored, key)
+        if index < 0 {
+            return Result.Err(Error("InvalidRecoveryCode", "the recovery code is not valid or was already used"))
+        }
+        remaining: list[str] = []
+        for i, h in enumerate(stored) {
+            if i != index {
+                remaining.append(h)
+            }
+        }
+        return Result.Ok(remaining)
+    }
+}

@@ -1,0 +1,14 @@
+[library]
+name = "@lam/totp"
+version = "1.0.0"
+description = "HOTP/TOTP one-time passwords, otpauth:// URIs, QR codes and recovery codes for Lammergeier"
+license = "Apache-2.0"
+authors = ["Lammergeier contributors"]
+repository = "https://github.com/thallium-solutions/lam-totp"
+homepage = "https://github.com/thallium-solutions/lam-totp"
+
+[compatibility]
+lamc = ">=2.1, <4"
+
+[scripts]
+test = "python3 tests/run_lamtotp_tests.py --verbose"

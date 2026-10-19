@@ -1,0 +1,134 @@
+# Test: otpauth:// provisioning URIs (Key Uri Format) — building TOTP and
+# HOTP links with percent-encoding of the label and parameters, parsing the
+# published examples and lenient variants, round trips of awkward issuer
+# and account names, and the typed errors for invalid links.
+#
+# expect: build: 9/9
+# expect: parse examples: 12/12
+# expect: parse variants: 9/9
+# expect: round trips: 6/6
+# expect: errors: 11/11
+# expect: derived generators: 4/4
+
+from @lam/totp import OtpAuth, Totp, Hotp
+from lamerrors import Result
+
+class Checks {
+    func init(self, name: str) {
+        self.name: str = name
+        self.passed: int = 0
+        self.total: int = 0
+    }
+
+    func eq(self, label: str, got: str, want: str) {
+        self.total++
+        if got == want {
+            self.passed++
+        } else {
+            print(f"FAIL {self.name} / {label}: got \"{got}\", want \"{want}\"")
+        }
+    }
+
+    func eqInt(self, label: str, got: int, want: int) {
+        self.eq(label, str(got), str(want))
+    }
+
+    func truth(self, label: str, value: bool) {
+        self.eq(label, str(value), "true")
+    }
+
+    func done(self) {
+        print(f"{self.name}: {self.passed}/{self.total}")
+    }
+}
+
+func describe(a: OtpAuth) -> str {
+    return f"{a.kind}|{a.issuer}|{a.account}|{a.secret}|{a.algorithm}|{a.digits}|{a.period}|{a.counter}|{a.image}"
+}
+
+func errorKind(uri: str) -> str {
+    r: Result[OtpAuth] = OtpAuth.parse(uri)
+    if r.ok() {
+        return "ok"
+    }
+    return r.error.kind
+}
+
+func main() {
+    secret: str = "JBSWY3DPEHPK3PXP"
+
+    c: Checks = Checks("build")
+    c.eq("google example", Totp().uri(secret, "Example", "alice@google.com"), "otpauth://totp/Example:alice@google.com?secret=JBSWY3DPEHPK3PXP&issuer=Example&algorithm=SHA1&digits=6&period=30")
+    c.eq("spaces are %20", Totp().uri(secret, "ACME Co", "john.doe@email.com"), "otpauth://totp/ACME%20Co:john.doe@email.com?secret=JBSWY3DPEHPK3PXP&issuer=ACME%20Co&algorithm=SHA1&digits=6&period=30")
+    c.eq("reserved characters", Totp().uri(secret, "A:B&C", "x y+z"), "otpauth://totp/A%3AB%26C:x%20y%2Bz?secret=JBSWY3DPEHPK3PXP&issuer=A%3AB%26C&algorithm=SHA1&digits=6&period=30")
+    c.eq("utf-8", Totp().uri(secret, "Bücher", "zoë"), "otpauth://totp/B%C3%BCcher:zo%C3%AB?secret=JBSWY3DPEHPK3PXP&issuer=B%C3%BCcher&algorithm=SHA1&digits=6&period=30")
+    c.eq("no issuer", Totp().uri(secret, "", "alice"), "otpauth://totp/alice?secret=JBSWY3DPEHPK3PXP&algorithm=SHA1&digits=6&period=30")
+    c.eq("settings and image", Totp(8, 60, "sha512").uri("jbsw y3dp ehpk 3pxp", "ACME", "ada", "https://example.com/logo.png?size=64"), "otpauth://totp/ACME:ada?secret=JBSWY3DPEHPK3PXP&issuer=ACME&algorithm=SHA512&digits=8&period=60&image=https%3A%2F%2Fexample.com%2Flogo.png%3Fsize%3D64")
+    c.eq("hotp", Hotp(6, "SHA256").uri(secret, "ACME", "ada", 42), "otpauth://hotp/ACME:ada?secret=JBSWY3DPEHPK3PXP&issuer=ACME&algorithm=SHA256&digits=6&counter=42")
+    c.eq("OtpAuth.toUri totp", OtpAuth(secret, "ACME", "ada").toUri(), "otpauth://totp/ACME:ada?secret=JBSWY3DPEHPK3PXP&issuer=ACME&algorithm=SHA1&digits=6&period=30")
+    c.eq("OtpAuth.toUri hotp", OtpAuth(secret, "ACME", "ada", kind = "HOTP", counter = 3).toUri(), "otpauth://hotp/ACME:ada?secret=JBSWY3DPEHPK3PXP&issuer=ACME&algorithm=SHA1&digits=6&counter=3")
+    c.done()
+
+    c = Checks("parse examples")
+    google: OtpAuth = OtpAuth.parse("otpauth://totp/Example:alice@google.com?secret=JBSWY3DPEHPK3PXP&issuer=Example").unwrap()
+    c.eq("kind", google.kind, "totp")
+    c.eq("issuer", google.issuer, "Example")
+    c.eq("account", google.account, "alice@google.com")
+    c.eq("secret", google.secret, "JBSWY3DPEHPK3PXP")
+    c.eq("default algorithm", google.algorithm, "SHA1")
+    c.eqInt("default digits", google.digits, 6)
+    c.eqInt("default period", google.period, 30)
+    acme: OtpAuth = OtpAuth.parse("otpauth://totp/ACME%20Co:john.doe@email.com?secret=HXDMVJECJJWSRB3HWIZR4IFUGFTMXBOZ&issuer=ACME%20Co&algorithm=SHA1&digits=6&period=30").unwrap()
+    c.eq("wiki example", describe(acme), "totp|ACME Co|john.doe@email.com|HXDMVJECJJWSRB3HWIZR4IFUGFTMXBOZ|SHA1|6|30|0|")
+    hotp: OtpAuth = OtpAuth.parse("otpauth://hotp/ACME:ada?secret=JBSWY3DPEHPK3PXP&counter=42&digits=8&algorithm=SHA256").unwrap()
+    c.eq("hotp", describe(hotp), "hotp|ACME|ada|JBSWY3DPEHPK3PXP|SHA256|8|30|42|")
+    imaged: OtpAuth = OtpAuth.parse("otpauth://totp/ACME:ada?secret=JBSWY3DPEHPK3PXP&image=https%3A%2F%2Fexample.com%2Flogo.png").unwrap()
+    c.eq("image", imaged.image, "https://example.com/logo.png")
+    c.eq("period 60", describe(OtpAuth.parse("otpauth://totp/ada?secret=JBSWY3DPEHPK3PXP&period=60&digits=7").unwrap()), "totp||ada|JBSWY3DPEHPK3PXP|SHA1|7|60|0|")
+    c.eq("sha512", OtpAuth.parse("otpauth://totp/ada?secret=JBSWY3DPEHPK3PXP&algorithm=sha512").unwrap().algorithm, "SHA512")
+    c.done()
+
+    c = Checks("parse variants")
+    c.eq("encoded colon and space before account", describe(OtpAuth.parse("otpauth://totp/Big%20Corp%3A%20ada@example.com?secret=jbswy3dpehpk3pxp").unwrap()), "totp|Big Corp|ada@example.com|JBSWY3DPEHPK3PXP|SHA1|6|30|0|")
+    c.eq("plus in the query", OtpAuth.parse("otpauth://totp/ada?secret=JBSWY3DPEHPK3PXP&issuer=Big+Corp").unwrap().issuer, "Big Corp")
+    c.eq("issuer parameter wins", OtpAuth.parse("otpauth://totp/Old:ada?secret=JBSWY3DPEHPK3PXP&issuer=New").unwrap().issuer, "New")
+    c.eq("label issuer when no parameter", OtpAuth.parse("otpauth://totp/Old:ada?secret=JBSWY3DPEHPK3PXP").unwrap().issuer, "Old")
+    c.eq("no issuer", OtpAuth.parse("otpauth://totp/ada?secret=JBSWY3DPEHPK3PXP").unwrap().issuer, "")
+    c.eq("upper-case scheme and type", OtpAuth.parse("OTPAUTH://TOTP/ada?secret=JBSWY3DPEHPK3PXP").unwrap().kind, "totp")
+    c.eq("padded spaced secret", OtpAuth.parse("otpauth://totp/ada?secret=MZXW6YQ%3D").unwrap().secret, "MZXW6YQ")
+    c.eq("fragment ignored", OtpAuth.parse("otpauth://totp/ada?secret=JBSWY3DPEHPK3PXP#top").unwrap().secret, "JBSWY3DPEHPK3PXP")
+    c.eq("surrounding whitespace", OtpAuth.parse("  otpauth://totp/ada?secret=JBSWY3DPEHPK3PXP\n").unwrap().account, "ada")
+    c.done()
+
+    c = Checks("round trips")
+    names: list[str] = ["ACME Co", "A:B&C", "Bücher 100%", "x=y?z#w", "slash/issuer", "plus+sign"]
+    for name in names {
+        uri: str = Totp(7, 45, "SHA256").uri(secret, name, name + "@example.com", "https://example.com/i.png?a=1&b=2")
+        back: OtpAuth = OtpAuth.parse(uri).unwrap()
+        c.eq(f"round trip {name}", describe(back), f"totp|{name}|{name}@example.com|JBSWY3DPEHPK3PXP|SHA256|7|45|0|https://example.com/i.png?a=1&b=2")
+    }
+    c.done()
+
+    c = Checks("errors")
+    c.eq("not otpauth", errorKind("https://example.com/?secret=JBSWY3DPEHPK3PXP"), "OtpAuthError")
+    c.eq("unsupported type", errorKind("otpauth://sms/ada?secret=JBSWY3DPEHPK3PXP"), "OtpAuthError")
+    c.eq("missing label", errorKind("otpauth://totp?secret=JBSWY3DPEHPK3PXP"), "OtpAuthError")
+    c.eq("missing secret", errorKind("otpauth://totp/ada?issuer=ACME"), "OtpAuthError")
+    c.eq("missing account", errorKind("otpauth://totp/ACME:?secret=JBSWY3DPEHPK3PXP"), "OtpAuthError")
+    c.eq("hotp without counter", errorKind("otpauth://hotp/ada?secret=JBSWY3DPEHPK3PXP"), "OtpAuthError")
+    c.eq("digits not a number", errorKind("otpauth://totp/ada?secret=JBSWY3DPEHPK3PXP&digits=six"), "OtpAuthError")
+    c.eq("bad percent-encoding", errorKind("otpauth://totp/ada%zz?secret=JBSWY3DPEHPK3PXP"), "OtpAuthError")
+    c.eq("invalid secret", errorKind("otpauth://totp/ada?secret=JBSWY3DP0"), "OtpSecretError")
+    c.eq("digits 9", errorKind("otpauth://totp/ada?secret=JBSWY3DPEHPK3PXP&digits=9"), "OtpConfigError")
+    c.eq("md5", errorKind("otpauth://totp/ada?secret=JBSWY3DPEHPK3PXP&algorithm=MD5"), "OtpConfigError")
+    c.done()
+
+    c = Checks("derived generators")
+    rfc: OtpAuth = OtpAuth.parse("otpauth://totp/ACME:ada?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8").unwrap()
+    c.eq("totp() keeps the settings", rfc.totp().code(rfc.secret, 59), "94287082")
+    c.eqInt("totp() verifies", rfc.totp().verify(rfc.secret, "94287082", 59), 1)
+    counter: OtpAuth = OtpAuth.parse("otpauth://hotp/ACME:ada?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&counter=1").unwrap()
+    c.eq("hotp() at the counter", counter.hotp().codeAt(counter.secret, counter.counter), "287082")
+    c.truth("validate", rfc.validate().ok())
+    c.done()
+}

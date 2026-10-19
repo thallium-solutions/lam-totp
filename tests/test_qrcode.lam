@@ -1,0 +1,253 @@
+# Test: QR Code building blocks against published values — Reed-Solomon
+# codewords of the Thonky tutorial examples (HELLO WORLD 1-M and the 5-Q
+# block), the ISO/IEC 18004 format and version information tables,
+# alignment pattern positions, byte-mode capacities — then the structure of
+# encoded symbols (finder, separator, timing, dark module, format and
+# version information read back from the matrix), mask selection, the SVG,
+# data: URI and text renderings, and errors.
+#
+# expect: reed-solomon: 3/3
+# expect: format information: 32/32
+# expect: version information: 4/4
+# expect: alignment positions: 5/5
+# expect: capacities: 8/8
+# expect: symbol structure: 12/12
+# expect: format and version read back: 4/4
+# expect: masks: 3/3
+# expect: svg and data uri: 9/9
+# expect: text: 3/3
+# expect: errors: 7/7
+
+from @lam/totp import QrCode, Totp
+from lambase64 import Base64
+from lamerrors import Result
+
+class Checks {
+    func init(self, name: str) {
+        self.name: str = name
+        self.passed: int = 0
+        self.total: int = 0
+    }
+
+    func eq(self, label: str, got: str, want: str) {
+        self.total++
+        if got == want {
+            self.passed++
+        } else {
+            print(f"FAIL {self.name} / {label}: got \"{got}\", want \"{want}\"")
+        }
+    }
+
+    func eqInt(self, label: str, got: int, want: int) {
+        self.eq(label, str(got), str(want))
+    }
+
+    func truth(self, label: str, value: bool) {
+        self.eq(label, str(value), "true")
+    }
+
+    func done(self) {
+        print(f"{self.name}: {self.passed}/{self.total}")
+    }
+}
+
+func bits(value: int, width: int) -> str {
+    out: str = ""
+    for i in range(width) {
+        out = ("1" if (value >> i) & 1 == 1 else "0") + out
+    }
+    return out
+}
+
+func joinInts(values: list[int]) -> str {
+    parts: list[str] = [str(v) for v in values]
+    return " ".join(parts)
+}
+
+# Whether the 7x7 finder pattern with its top-left corner at (x, y) and the
+# light separator around it are intact.
+func finderOk(qr: QrCode, x: int, y: int) -> bool {
+    for dy in range(-1, 8) {
+        for dx in range(-1, 8) {
+            px: int = x + dx
+            py: int = y + dy
+            if px < 0 or py < 0 or px >= qr.size or py >= qr.size {
+                continue
+            }
+            # Named operands: lamc 2.1.1 mis-compiles ``int = max(abs(a), ...)``.
+            ax: int = abs(dx - 3)
+            ay: int = abs(dy - 3)
+            ring: int = max(ax, ay)
+            want: bool = ring != 2 and ring != 4
+            if qr.isDark(px, py) != want {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func timingOk(qr: QrCode) -> bool {
+    for i in range(8, qr.size - 8) {
+        if qr.isDark(i, 6) != (i % 2 == 0) or qr.isDark(6, i) != (i % 2 == 0) {
+            return false
+        }
+    }
+    return true
+}
+
+# Format information around the top-left finder (bit 14 first) and the
+# copy split between the other two finders.
+func formatNearTopLeft(qr: QrCode) -> str {
+    out: str = ""
+    for x in [0, 1, 2, 3, 4, 5, 7, 8] {
+        out += "1" if qr.isDark(x, 8) else "0"
+    }
+    for y in [7, 5, 4, 3, 2, 1, 0] {
+        out += "1" if qr.isDark(8, y) else "0"
+    }
+    return out
+}
+
+func formatSplit(qr: QrCode) -> str {
+    out: str = ""
+    for i in range(7) {
+        out += "1" if qr.isDark(8, qr.size - 1 - i) else "0"
+    }
+    for i in range(8) {
+        out += "1" if qr.isDark(qr.size - 8 + i, 8) else "0"
+    }
+    return out
+}
+
+# Version information block next to the bottom-left finder (bit 17 first).
+func versionBlock(qr: QrCode) -> str {
+    out: str = ""
+    for i in range(18) {
+        bit: int = 17 - i
+        out += "1" if qr.isDark(bit // 3, qr.size - 11 + bit % 3) else "0"
+    }
+    return out
+}
+
+func main() {
+    c: Checks = Checks("reed-solomon")
+    c.eq("thonky HELLO WORLD 1-M", joinInts(QrCode.reedSolomon([32, 91, 11, 120, 209, 114, 220, 77, 67, 64, 236, 17, 236, 17, 236, 17], 10)), "196 35 39 119 235 215 231 226 93 23")
+    c.eq("thonky 5-Q group 1 block 1", joinInts(QrCode.reedSolomon([67, 85, 70, 134, 87, 38, 85, 194, 119, 50, 6, 18, 6, 103, 38], 18)), "213 199 11 45 115 247 241 223 229 248 154 117 154 111 86 161 111 39")
+    c.eqInt("invalid degree", len(QrCode.reedSolomon([1, 2, 3], 0)), 0)
+    c.done()
+
+    c = Checks("format information")
+    table: dict[str, list[str]] = {
+        "L": ["111011111000100", "111001011110011", "111110110101010", "111100010011101", "110011000101111", "110001100011000", "110110001000001", "110100101110110"],
+        "M": ["101010000010010", "101000100100101", "101111001111100", "101101101001011", "100010111111001", "100000011001110", "100111110010111", "100101010100000"],
+        "Q": ["011010101011111", "011000001101000", "011111100110001", "011101000000110", "010010010110100", "010000110000011", "010111011011010", "010101111101101"],
+        "H": ["001011010001001", "001001110111110", "001110011100111", "001100111010000", "000011101100010", "000001001010101", "000110100001100", "000100000111011"],
+    }
+    for level in ["L", "M", "Q", "H"] {
+        for mask in range(8) {
+            c.eq(f"{level}-{mask}", bits(QrCode.formatBits(level, mask), 15), table[level][mask])
+        }
+    }
+    c.done()
+
+    c = Checks("version information")
+    c.eq("version 7", bits(QrCode.versionBits(7), 18), "000111110010010100")
+    c.eq("version 8", bits(QrCode.versionBits(8), 18), "001000010110111100")
+    c.eq("version 40", bits(QrCode.versionBits(40), 18), "101000110001101001")
+    c.eqInt("version 6 has none", QrCode.versionBits(6), -1)
+    c.done()
+
+    c = Checks("alignment positions")
+    c.eq("version 2", joinInts(QrCode.alignmentPositions(2)), "6 18")
+    c.eq("version 7", joinInts(QrCode.alignmentPositions(7)), "6 22 38")
+    c.eq("version 10", joinInts(QrCode.alignmentPositions(10)), "6 28 50")
+    c.eq("version 32", joinInts(QrCode.alignmentPositions(32)), "6 34 60 86 112 138")
+    c.eq("version 40", joinInts(QrCode.alignmentPositions(40)), "6 30 58 86 114 142 170")
+    c.done()
+
+    c = Checks("capacities")
+    # ISO/IEC 18004:2015 table 7, byte mode.
+    c.eqInt("1-L", QrCode.capacity(1, "L"), 17)
+    c.eqInt("1-M", QrCode.capacity(1, "M"), 14)
+    c.eqInt("1-Q", QrCode.capacity(1, "Q"), 11)
+    c.eqInt("1-H", QrCode.capacity(1, "H"), 7)
+    c.eqInt("10-M", QrCode.capacity(10, "m"), 213)
+    c.eqInt("40-L", QrCode.capacity(40, "L"), 2953)
+    c.eqInt("40-H", QrCode.capacity(40, "H"), 1273)
+    c.eqInt("invalid", QrCode.capacity(41, "M"), -1)
+    c.done()
+
+    hello: QrCode = QrCode.encode("HELLO WORLD", "M").unwrap()
+    uri: str = Totp().uri("JBSWY3DPEHPK3PXP", "ACME Co", "john.doe@email.com")
+    big: QrCode = QrCode.encode(uri, "Q").unwrap()
+
+    c = Checks("symbol structure")
+    c.eqInt("HELLO WORLD is version 1", hello.version, 1)
+    c.eqInt("21 modules", hello.size, 21)
+    c.eqInt("441 modules in the matrix", len(hello.modules), 441)
+    c.truth("top-left finder", finderOk(hello, 0, 0))
+    c.truth("top-right finder", finderOk(hello, hello.size - 7, 0))
+    c.truth("bottom-left finder", finderOk(hello, 0, hello.size - 7))
+    c.truth("timing patterns", timingOk(hello))
+    c.truth("dark module", hello.isDark(8, 4 * hello.version + 9))
+    c.eqInt("otpauth uri at Q is version 9", big.version, 9)
+    c.truth("version 9 finders", finderOk(big, 0, 0) and finderOk(big, big.size - 7, 0) and finderOk(big, 0, big.size - 7))
+    c.truth("version 9 timing", timingOk(big))
+    c.eq("rows()", hello.rows()[0][:7], "1111111")
+    c.done()
+
+    c = Checks("format and version read back")
+    c.eq("format near the top-left finder", formatNearTopLeft(hello), bits(QrCode.formatBits("M", hello.mask), 15))
+    c.eq("format split copy", formatSplit(hello), bits(QrCode.formatBits("M", hello.mask), 15))
+    c.eq("format of the Q symbol", formatNearTopLeft(big), bits(QrCode.formatBits("Q", big.mask), 15))
+    c.eq("version block", versionBlock(big), bits(QrCode.versionBits(9), 18))
+    c.done()
+
+    c = Checks("masks")
+    lowest: int = 1000000
+    for m in range(8) {
+        forced: QrCode = QrCode.encode("HELLO WORLD", "M", mask = m).unwrap()
+        if forced.penalty() < lowest {
+            lowest = forced.penalty()
+        }
+    }
+    c.eqInt("automatic mask has the lowest penalty", hello.penalty(), lowest)
+    c.eqInt("forced mask kept", QrCode.encode("HELLO WORLD", "M", mask = 6).unwrap().mask, 6)
+    c.eqInt("minVersion raises the version", QrCode.encode("HELLO WORLD", "M", 5).unwrap().version, 5)
+    c.done()
+
+    c = Checks("svg and data uri")
+    svg: str = hello.toSvg()
+    c.truth("svg root", svg.startsWith("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 29 29\" width=\"116\" height=\"116\""))
+    c.truth("white background", svg.contains("<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>"))
+    c.truth("first finder row as one run", svg.contains("M4,4h7v1h-7z"))
+    c.truth("closed", svg.endsWith("\"/></svg>"))
+    c.truth("scale 0 omits the size", hello.toSvg(0).startsWith("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 29 29\" shape-rendering=\"crispEdges\">"))
+    c.truth("colours are escaped", hello.toSvg(4, 4, "\"><script>").contains("fill=\"&quot;&gt;&lt;script&gt;\""))
+    c.truth("transparent background", not hello.toSvg(4, 4, "#000", "").contains("<rect"))
+    data: str = hello.toDataUri()
+    c.truth("data uri prefix", data.startsWith("data:image/svg+xml;base64,"))
+    c.eq("data uri decodes to the svg", Base64.decode(data[len("data:image/svg+xml;base64,"):]).unwrap(), svg)
+    c.done()
+
+    c = Checks("text")
+    text: str = hello.toText()
+    lines: list[str] = text.split("\n")
+    c.eqInt("two module rows per line", len(lines), 13 + 1)
+    c.truth("finder top edge in half blocks", lines[1].startsWith("  █▀▀▀▀▀█"))
+    c.truth("inverted rendering differs", hello.toText(2, true) != text)
+    c.done()
+
+    c = Checks("errors")
+    tooLong: Result[QrCode] = QrCode.encode(uri * 3, "H", 1, 10)
+    c.truth("too long for version 10", not tooLong.ok())
+    c.eq("error kind", tooLong.error.kind, "QrCodeError")
+    limit: int = QrCode.capacity(10, "H")
+    c.truth("message names the capacity", tooLong.error.message.contains(f"version 10 at level H ({limit} bytes)"))
+    c.truth("bad level", not QrCode.encode("x", "X").ok())
+    c.truth("bad mask", not QrCode.encode("x", "M", mask = 8).ok())
+    c.truth("bad version range", not QrCode.encode("x", "M", 0).ok())
+    c.truth("svg helper propagates", not QrCode.svg(uri * 30, "H").ok())
+    c.done()
+}
