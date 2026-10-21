@@ -19,9 +19,7 @@ from lamhash import Hash
 
 func filler(n: int) -> str {
     unit: str = "otpauth://totp/ACME%20Co:john.doe@email.com?secret=HXDMVJECJJWSRB3HWIZR4IFUGFTMXBOZ&issuer=ACME%20Co&algorithm=SHA1&digits=6&period=30&image=https%3A%2F%2Fexample.com%2Flogo.png#"
-    # A named count: lamc 2.1.1 mis-compiles ``str * (int / int)``.
-    count: int = n // len(unit) + 1
-    text: str = unit * count
+    text: str = unit * (n // len(unit) + 1)
     return text[:n]
 }
 

@@ -74,10 +74,7 @@ func finderOk(qr: QrCode, x: int, y: int) -> bool {
             if px < 0 or py < 0 or px >= qr.size or py >= qr.size {
                 continue
             }
-            # Named operands: lamc 2.1.1 mis-compiles ``int = max(abs(a), ...)``.
-            ax: int = abs(dx - 3)
-            ay: int = abs(dy - 3)
-            ring: int = max(ax, ay)
+            ring: int = max(abs(dx - 3), abs(dy - 3))
             want: bool = ring != 2 and ring != 4
             if qr.isDark(px, py) != want {
                 return false

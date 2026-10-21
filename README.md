@@ -54,7 +54,7 @@ reference encoders.
 
 ## Requirements
 
-- `lamc` 2.1 or newer (`>=2.1, <4`).
+- `lamc` 3.0 or newer (`>=3.0, <4`).
 - No Go module dependencies.
 
 ## Installation
@@ -63,13 +63,13 @@ Add the release to `lamlib.toml`:
 
 ```toml
 [dependencies]
-"@lam/totp" = { git = "https://github.com/thallium-solutions/lam-totp.git", ref = "1.0.0" }
+"@lam/totp" = { git = "https://github.com/thallium-solutions/lam-totp.git", ref = "1.0.1" }
 ```
 
 or install it directly:
 
 ```bash
-lamc install https://github.com/thallium-solutions/lam-totp.git@1.0.0
+lamc install https://github.com/thallium-solutions/lam-totp.git@1.0.1
 lamc install ../lam-totp          # a local checkout
 ```
 
@@ -387,7 +387,7 @@ python3 tests/run_lamtotp_tests.py --verbose
 python3 tests/run_lamtotp_tests.py --verbose qrcode otpauth   # a subset
 ```
 
-The runner uses `lamc` from `PATH` (2.1 or newer), stages this checkout as
+The runner uses `lamc` from `PATH` (3.0 or newer), stages this checkout as
 `extlibs/@lam/totp` in a temporary directory, compiles each
 `tests/test_*.lam` program without caches and compares its output with the
 `# expect:` lines. The suites cover the RFC 4226 and RFC 6238 test vectors
