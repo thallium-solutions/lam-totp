@@ -54,7 +54,7 @@ reference encoders.
 
 ## Requirements
 
-- `lamc` 3.0 or newer (`>=3.0, <4`).
+- `lamc` 3.0 or newer (`>=3.0, <5`).
 - No Go module dependencies.
 
 ## Installation
