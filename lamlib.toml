@@ -1,6 +1,6 @@
 [library]
 name = "@lam/totp"
-version = "1.0.2"
+version = "1.0.3"
 description = "HOTP/TOTP one-time passwords, otpauth:// URIs, QR codes and recovery codes for Lammergeier"
 license = "Apache-2.0"
 authors = ["Lammergeier contributors"]

@@ -63,13 +63,13 @@ Add the release to `lamlib.toml`:
 
 ```toml
 [dependencies]
-"@lam/totp" = { git = "https://github.com/thallium-solutions/lam-totp.git", ref = "1.0.1" }
+"@lam/totp" = { git = "https://github.com/thallium-solutions/lam-totp.git", ref = "1.0.3" }
 ```
 
 or install it directly:
 
 ```bash
-lamc install https://github.com/thallium-solutions/lam-totp.git@1.0.1
+lamc install https://github.com/thallium-solutions/lam-totp.git@1.0.3
 lamc install ../lam-totp          # a local checkout
 ```
 

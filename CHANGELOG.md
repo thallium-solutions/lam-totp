@@ -2,6 +2,23 @@
 
 All notable changes to `@lam/totp` are documented in this file.
 
+## [1.0.3] - 2026-11-14
+
+### Tests
+
+- `tests/test_totp_bytes_concurrency.lam`: byte-level boundaries (300 random
+  secrets decode to exactly 20 bytes and re-encode to themselves, non-UTF-8
+  keys, keys hashed as bytes), the QR byte capacity with two- and four-byte
+  characters, non-ASCII input (full-width digits and letters, non-ASCII
+  separators and punctuation, emoji issuer and accented account through
+  `OtpAuth` and its QR code), a `Totp` and `RecoveryCodes` shared by 48 async
+  tasks, and an enrolment service class composing `OtpAuth`, `Totp`, recovery
+  codes, `?`, `do/catch` and comprehensions across concurrently enrolled
+  users.
+- `tests/test_secret.lam` counts the decoded key in bytes
+  (`len(bytes(raw))`): `len(raw)` counts characters since lamc 4.14, so the
+  test failed whenever random key bytes formed a multi-byte UTF-8 sequence.
+
 ## [1.0.2] - 2026-11-03
 
 ### Changed

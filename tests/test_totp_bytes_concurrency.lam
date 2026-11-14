@@ -1,0 +1,233 @@
+# Test: byte-level boundaries (lamc 4.14 strings count characters, keys and
+# QR payloads are bytes), non-ASCII input, and concurrent use from tasks.
+#
+#   * Binary secrets: 300 random secrets decode to exactly 20 bytes
+#     (`len(bytes(raw))`) and re-encode to themselves, whatever characters
+#     the bytes form; a secret of 0xff bytes is not valid UTF-8 and still
+#     round-trips.
+#   * QR byte capacity: a version 1-M symbol holds `capacity(1, "M")`
+#     bytes, so 7 two-byte characters fit and 8 do not, as 3 four-byte
+#     characters do and 4 do not; the error counts bytes.
+#   * Non-ASCII input: full-width digits are not a code, full-width letters
+#     not a secret, recovery codes drop non-ASCII punctuation, a non-ASCII
+#     separator groups codes; an emoji issuer and accented account survive
+#     `OtpAuth` round trips through the URI and its QR code.
+#   * Concurrency: one `Totp` (SHA-256, 8 digits) and `RecoveryCodes` shared
+#     by 48 async tasks agree with a sequential computation; an enrolment
+#     service class composes `OtpAuth`, `Totp`, recovery codes, `?`,
+#     do/catch and comprehensions across concurrently enrolled users.
+#
+# expect: binary secrets: 7/7
+# expect: qr byte capacity: 8/8
+# expect: non-ascii input: 9/9
+# expect: concurrency: 5/5
+# expect: enrolment service: 7/7
+
+from @lam/totp import Totp, Hotp, OtpSecret, OtpAuth, QrCode, RecoveryCodes
+from lamerrors import Result, Error
+
+class Checks {
+    func init(self, name: str) {
+        self.name: str = name
+        self.passed: int = 0
+        self.total: int = 0
+    }
+
+    func eq(self, label: str, got: str, want: str) {
+        self.total++
+        if got == want {
+            self.passed++
+        } else {
+            print(f"FAIL {self.name} / {label}: got \"{got}\", want \"{want}\"")
+        }
+    }
+
+    func eqInt(self, label: str, got: int, want: int) {
+        self.eq(label, str(got), str(want))
+    }
+
+    func truth(self, label: str, value: bool) {
+        self.eq(label, str(value), "true")
+    }
+
+    func done(self) {
+        print(f"{self.name}: {self.passed}/{self.total}")
+    }
+}
+
+async func codeTask(totp: Totp, secret: str, unix: int) -> str {
+    return totp.code(secret, unix)
+}
+
+async func verifyTask(totp: Totp, secret: str, code: str, unix: int) -> int {
+    return totp.verify(secret, code, unix)
+}
+
+async func consumeTask(code: str, stored: list[str]) -> Result[list[str]] {
+    return RecoveryCodes.consume(code, stored, "server-key")
+}
+
+#- One user's MFA state, as an application would keep it. -#
+class Enrolment {
+    func init(self, account: str, auth: OtpAuth, recovery: list[str], hashes: list[str]) {
+        self.account: str = account
+        self.auth: OtpAuth = auth
+        self.recovery: list[str] = recovery
+        self.hashes: list[str] = hashes
+        self.lastStep: int = -1
+    }
+
+    func signIn(self, code: str, nowUnix: int) -> Result[int] {
+        step: int = self.auth.totp().verify(self.auth.secret, code, nowUnix, self.lastStep)
+        if step < 0 {
+            return Result.Err(Error("InvalidCode", f"{self.account}: code refused"))
+        }
+        self.lastStep = step
+        return Result.Ok(step)
+    }
+
+    func recover(self, code: str) -> Result[int] {
+        self.hashes = RecoveryCodes.consume(code, self.hashes, "server-key")?
+        return Result.Ok(len(self.hashes))
+    }
+}
+
+func enrol(account: str) -> Result[Enrolment] {
+    secret: str = Totp.newSecret(32)
+    link: str = OtpAuth(secret, "🦅 Lammergeier", account, algorithm="SHA256", digits=8, period=60).toUri()
+    # What an authenticator app does with the scanned link.
+    auth: OtpAuth = OtpAuth.parse(link)?
+    _ = auth.qrCode("Q")?
+    codes: list[str] = RecoveryCodes.generate(4)?
+    return Result.Ok(Enrolment(account, auth, codes, [RecoveryCodes.digest(c, "server-key") for c in codes]))
+}
+
+async func enrolTask(account: str) -> Result[Enrolment] {
+    return enrol(account)
+}
+
+func main() {
+    c: Checks = Checks("binary secrets")
+    sizes: list[int] = []
+    roundTrips: int = 0
+    for _ in range(300) {
+        secret: str = OtpSecret.generate()
+        raw: str = OtpSecret.decode(secret).unwrap()
+        sizes.append(len(bytes(raw)))
+        if OtpSecret.encode(raw) == secret {
+            roundTrips++
+        }
+    }
+    c.truth("every secret decodes to 20 bytes", sizes.all(lambda n: n == 20))
+    c.eqInt("every secret re-encodes to itself", roundTrips, 300)
+    ff: str = OtpSecret.decode("77777777").unwrap()
+    c.eqInt("0xff bytes", len(bytes(ff)), 5)
+    c.eq("0xff bytes re-encode", OtpSecret.encode(ff), "77777777")
+    c.eqInt("newSecret(64) is 64 bytes", len(bytes(OtpSecret.decode(Totp.newSecret(64)).unwrap())), 64)
+    c.eqInt("Hotp.newSecret(10) raised to 16 bytes", len(bytes(OtpSecret.decode(Hotp.newSecret(10)).unwrap())), 16)
+    # A key with multi-byte characters is hashed as its bytes: the code of
+    # the Base32 of "é" (2 bytes) equals the code of the hex key c3a9.
+    c.eq("key bytes, not characters", Hotp().codeAt(OtpSecret.encode("é"), 7), Hotp().codeAt(OtpSecret.fromHex("c3a9").unwrap(), 7))
+    c.done()
+
+    c = Checks("qr byte capacity")
+    capacity: int = QrCode.capacity(1, "M")
+    c.eqInt("version 1-M holds 14 bytes", capacity, 14)
+    c.truth("14 ASCII characters fit", QrCode.encode("a" * capacity, "M", 1, 1).ok())
+    c.truth("15 ASCII characters do not", not QrCode.encode("a" * (capacity + 1), "M", 1, 1).ok())
+    c.truth("7 two-byte characters fit", QrCode.encode("é" * 7, "M", 1, 1).ok())
+    tooMany: Result[QrCode] = QrCode.encode("é" * 8, "M", 1, 1)
+    c.truth("8 two-byte characters do not", not tooMany.ok() and tooMany.error.kind == "QrCodeError")
+    c.truth("the error counts bytes", tooMany.error.message.contains("16 bytes"))
+    c.truth("3 four-byte characters fit", QrCode.encode("🦅" * 3, "M", 1, 1).ok())
+    c.truth("4 four-byte characters do not", not QrCode.encode("🦅" * 4, "M", 1, 1).ok())
+    c.done()
+
+    c = Checks("non-ascii input")
+    totp: Totp = Totp()
+    secret: str = "JBSWY3DPEHPK3PXP"
+    now: int = 1700000000
+    code: str = totp.code(secret, now)
+    fullWidth: str = "".join([chr(ord(d) - ord("0") + 0xFF10) for d in code])
+    c.eqInt("full-width digits are not a code", totp.verify(secret, fullWidth, now), -1)
+    c.eqInt("ascii digits are", totp.verify(secret, code, now), totp.stepAt(now))
+    c.truth("full-width letters are not Base32", not OtpSecret.isValid("ＪＢＳＷＹ３ＤＰ"))
+    c.eq("recovery normalize drops non-ASCII", RecoveryCodes.normalize("K7M2Q—X9PFD ✓ é"), "k7m2qx9pfd")
+    grouped: list[str] = RecoveryCodes.generate(2, 10, 5, separator="·").unwrap()
+    c.truth("non-ASCII separator groups", grouped.all(lambda g: len(g) == 11 and g[5] == "·"))
+    c.eq("separator does not change the digest", RecoveryCodes.digest(grouped[0]), RecoveryCodes.digest(grouped[0].replace("·", "-")))
+    auth: OtpAuth = OtpAuth(secret, "🦅 Lammergeier", "zoë+mfa@exämple.com")
+    back: OtpAuth = OtpAuth.parse(auth.toUri()).unwrap()
+    c.truth("emoji issuer and accented account round-trip", back.issuer == "🦅 Lammergeier" and back.account == "zoë+mfa@exämple.com")
+    c.truth("the link is ASCII", len(bytes(auth.toUri())) == len(auth.toUri()))
+    qr: QrCode = auth.qrCode().unwrap()
+    c.truth("its QR code is larger than version 1", qr.version > 1 and qr.size == 4 * qr.version + 17)
+    c.done()
+
+    c = Checks("concurrency")
+    shared: Totp = Totp(8, 30, "sha-256")
+    secrets: list[str] = [OtpSecret.generate() for _ in range(8)]
+    times: list[int] = [1600000000 + 37 * i for i in range(48)]
+    pending = [codeTask(shared, secrets[i % 8], times[i]) for i in range(48)]
+    concurrent: list[str] = []
+    for task in pending {
+        concurrent.append(await task)
+    }
+    sequential: list[str] = [shared.code(secrets[i % 8], times[i]) for i in range(48)]
+    c.truth("codes agree with a sequential run", concurrent == sequential)
+    c.truth("codes are 8 digits", concurrent.all(lambda x: len(x) == 8))
+    verifications = [verifyTask(shared, secrets[i % 8], concurrent[i], times[i]) for i in range(48)]
+    steps: list[int] = []
+    for task in verifications {
+        steps.append(await task)
+    }
+    c.truth("every task verifies its code", steps == [shared.stepAt(t) for t in times])
+    codes: list[str] = RecoveryCodes.generate(12).unwrap()
+    stored: list[str] = [RecoveryCodes.digest(x, "server-key") for x in codes]
+    consumes = [consumeTask(x, stored) for x in codes]
+    left: list[int] = []
+    for task in consumes {
+        r: Result[list[str]] = await task
+        left.append(len(r.unwrap()) if r.ok() else -1)
+    }
+    c.truth("each code consumes its own hash", left.all(lambda n: n == 11))
+    wrongKey = consumeTask(codes[0], [RecoveryCodes.digest(codes[0], "other-key")])
+    refused: Result[list[str]] = await wrongKey
+    c.eq("another key is refused", refused.error.kind, "InvalidRecoveryCode")
+    c.done()
+
+    c = Checks("enrolment service")
+    accounts: list[str] = [f"user{i}@exämple.com" for i in range(6)]
+    enrolments = [enrolTask(a) for a in accounts]
+    users: dict[str, Enrolment] = {}
+    for task in enrolments {
+        r: Result[Enrolment] = await task
+        if r.ok() {
+            e: Enrolment = r.unwrap()
+            users[e.account] = e
+        }
+    }
+    c.eqInt("every user enrolled", len(users), 6)
+    c.truth("settings come from the parsed link", [u for _, u in users if u.auth.digits == 8 and u.auth.period == 60 and u.auth.algorithm == "SHA256"] != [] and len(set([u.auth.secret for _, u in users])) == 6)
+    t0: int = 1700000000
+    alice: Enrolment = users["user0@exämple.com"]
+    first: str = alice.auth.totp().code(alice.auth.secret, t0)
+    c.truth("a code signs in once", alice.signIn(first, t0).ok() and not alice.signIn(first, t0).ok())
+    other: Enrolment = users["user1@exämple.com"]
+    c.truth("users do not share state", other.signIn(other.auth.totp().code(other.auth.secret, t0), t0).ok())
+    outcome: str = ""
+    do {
+        left2: int = alice.recover(alice.recovery[0])?
+        outcome = f"recovered, {left2} left"
+        _ = alice.recover(alice.recovery[0])?
+        outcome = "used twice"
+    } catch err {
+        outcome += f"; then {err.kind}"
+    }
+    c.eq("recovery codes work once", outcome, "recovered, 3 left; then InvalidRecoveryCode")
+    wrong: Result[int] = alice.signIn("00000000", t0 + 60)
+    c.eq("a wrong code is a typed error", wrong.error.kind, "InvalidCode")
+    bad: Result[OtpAuth] = OtpAuth.parse("otpauth://totp/x:y?secret=JBSWY3DP&digits=12")
+    c.eq("a bad link propagates its kind", bad.error.kind, "OtpConfigError")
+    c.done()
+}
